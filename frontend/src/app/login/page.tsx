@@ -174,8 +174,8 @@ function LoginPageContent() {
                 <img
                   src={
                     theme === "dark"
-                      ? "/brand/logo-unooria-dark.png"
-                      : "/brand/logo-unooria.png"
+                      ? withBasePath("/brand/logo-unooria-dark.png")
+                      : withBasePath("/brand/logo-unooria.png")
                   }
                   alt="Unooria"
                   className="h-5 w-auto select-none"

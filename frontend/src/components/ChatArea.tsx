@@ -533,7 +533,7 @@ export function ChatArea({
                   <div className="flex flex-wrap items-center gap-2">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={theme === "dark" ? "/brand/logo-unooria-dark.png" : "/brand/logo-unooria.png"}
+                      src={theme === "dark" ? withBasePath("/brand/logo-unooria-dark.png") : withBasePath("/brand/logo-unooria.png")}
                       alt="Unooria"
                       className="h-7 w-auto"
                     />

@@ -1,5 +1,7 @@
 "use client";
 
+import { withBasePath } from "@/lib/basePath";
+
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -63,8 +65,8 @@ export default function AuthCallbackPage() {
           <img
             src={
               theme === "dark"
-                ? "/brand/logo-unooria-dark.png"
-                : "/brand/logo-unooria.png"
+                ? withBasePath("/brand/logo-unooria-dark.png")
+                : withBasePath("/brand/logo-unooria.png")
             }
             alt="Unooria"
             className="h-5 w-auto select-none"

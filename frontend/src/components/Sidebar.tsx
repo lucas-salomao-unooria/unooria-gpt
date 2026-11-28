@@ -1,5 +1,7 @@
 "use client";
 
+import { withBasePath } from "@/lib/basePath";
+
 import React, { useEffect, useRef, useState } from "react";
 import {
   Blocks,
@@ -224,7 +226,7 @@ export function Sidebar({
           <div className="flex items-center gap-1.5 pr-2">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
-              src={theme === "dark" ? "/brand/logo-unooria-dark.png" : "/brand/logo-unooria.png"}
+              src={theme === "dark" ? withBasePath("/brand/logo-unooria-dark.png") : withBasePath("/brand/logo-unooria.png")}
               className="h-[18px] w-auto shrink-0"
               alt="Unooria"
             />
@@ -629,7 +631,7 @@ export function Sidebar({
               <div className="flex items-center gap-1.5 pt-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
-                  src={theme === "dark" ? "/brand/symbol-unooria-dark.png" : "/brand/symbol-unooria.png"}
+                  src={theme === "dark" ? withBasePath("/brand/symbol-unooria-dark.png") : withBasePath("/brand/symbol-unooria.png")}
                   className="h-3 w-auto shrink-0"
                   alt=""
                 />
