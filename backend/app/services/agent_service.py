@@ -1,0 +1,905 @@
+"""Serviço de execução do agente conversacional usando exclusivamente ``claude_agent_sdk``."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    ResultMessage,
+    StreamEvent,
+    SystemMessage,
+    TextBlock,
+    ThinkingBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
+from claude_agent_sdk.types import (
+    PermissionResultAllow,
+    PermissionResultDeny,
+    PermissionRuleValue,
+    PermissionUpdate,
+    ToolPermissionContext,
+)
+
+from app import config, database
+from app.services import artifact_service, auth_service, mcp_service, project_service, registry_service
+
+ACTIVE_CLIENTS: dict[str, ClaudeSDKClient] = {}
+PENDING_PERMISSIONS: dict[str, dict[str, Any]] = {}
+SESSION_APPROVED_TOOLS: dict[str, set[str]] = {}
+
+READ_ONLY_SAFE_TOOLS = ["Read", "Glob", "Grep", "Skill", "ToolSearch"]
+ALL_TOOLS = [
+    "Read",
+    "Write",
+    "Edit",
+    "Bash",
+    "PowerShell",
+    "Glob",
+    "Grep",
+    "Skill",
+    "WebSearch",
+    "WebFetch",
+    "DesignSync",
+    "ToolSearch",
+]
+
+MAX_CHARS_PER_NEW_DOC = 15_000
+MAX_CHARS_TOTAL_DOCS = 30_000
+TRUNCATED_PREVIEW_CHARS = 4_000
+
+
+def _sse_event(event_type: str, payload: dict[str, Any] | None = None) -> str:
+    """Formata um evento SSE no formato ``data: {...}\\n\\n``."""
+    data = {"type": event_type, **(payload or {})}
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _resolve_future_threadsafe(
+    fut: asyncio.Future[dict[str, Any]],
+    payload: dict[str, Any],
+) -> None:
+    """Resolve uma ``asyncio.Future`` com segurança, no mesmo loop ou via outro thread."""
+    loop = fut.get_loop()
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+
+    if running_loop is loop:
+        if not fut.done():
+            fut.set_result(payload)
+    else:
+        def _set() -> None:
+            if not fut.done():
+                fut.set_result(payload)
+
+        loop.call_soon_threadsafe(_set)
+
+
+def resolve_permission(
+    request_id: str,
+    decision: str,
+    message: str | None = None,
+) -> bool:
+    """Resolve uma solicitação pendente de permissão de ferramenta."""
+    entry = PENDING_PERMISSIONS.get(request_id)
+    if not entry:
+        return False
+    fut = entry.get("future")
+    if fut is None or fut.done():
+        return False
+    _resolve_future_threadsafe(fut, {"decision": decision, "message": message})
+    return True
+
+
+async def stop_conversation(conv_id: str) -> bool:
+    """Interrompe a execução ativa do agente e nega permissões pendentes da conversa."""
+    resolved_any = False
+    for entry in list(PENDING_PERMISSIONS.values()):
+        if entry.get("conversation_id") == conv_id:
+            fut = entry.get("future")
+            if fut is not None and not fut.done():
+                _resolve_future_threadsafe(
+                    fut,
+                    {"decision": "deny", "message": "Execução interrompida pelo usuário."},
+                )
+                resolved_any = True
+
+    client = ACTIVE_CLIENTS.get(conv_id)
+    if not client:
+        return resolved_any
+    await client.interrupt()
+    return True
+
+
+def _copy_if_changed(src: Path, dst: Path) -> None:
+    """Copia ``src`` para ``dst`` somente se o arquivo destino não existir ou diferir em tamanho/mtime."""
+    if not src.is_file():
+        return
+    if dst.is_file():
+        src_stat = src.stat()
+        dst_stat = dst.stat()
+        if src_stat.st_size == dst_stat.st_size and src_stat.st_mtime_ns == dst_stat.st_mtime_ns:
+            return
+    shutil.copy2(src, dst)
+
+
+def _stage_conversation_documents(
+    conv_id: str,
+    docs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Copia documentos da conversa/projeto para ``data/agent_workspace/conversations/{conv_id}/documents/``."""
+    conv_docs_dir = config.AGENT_WORKSPACE_DIR / "conversations" / conv_id / "documents"
+    conv_docs_dir.mkdir(parents=True, exist_ok=True)
+
+    staged: list[dict[str, Any]] = []
+    for doc in docs:
+        doc_prefix = doc["id"][:8]
+        safe_name = doc["filename"]
+        workspace_extracted = conv_docs_dir / f"{doc_prefix}_{safe_name}.extracted.md"
+        workspace_original = conv_docs_dir / f"{doc_prefix}_{safe_name}"
+
+        src_extracted = Path(doc["extracted_path"])
+        src_original = Path(doc["original_path"])
+
+        _copy_if_changed(src_extracted, workspace_extracted)
+        _copy_if_changed(src_original, workspace_original)
+
+        rel_extracted = workspace_extracted.relative_to(config.AGENT_WORKSPACE_DIR).as_posix()
+        staged.append(
+            {
+                **doc,
+                "workspace_extracted_rel": rel_extracted,
+                "workspace_extracted_abs": str(workspace_extracted),
+            }
+        )
+    return staged
+
+
+def _build_prompt_with_documents(
+    user_message: str,
+    new_docs: list[dict[str, Any]],
+    all_conv_docs: list[dict[str, Any]],
+) -> str:
+    """Monta o prompt completo embutindo caminhos e trechos/conteúdo dos documentos."""
+    if not new_docs and not all_conv_docs:
+        return user_message
+
+    sections: list[str] = []
+
+    if all_conv_docs:
+        lines = ["## Documentos disponíveis no workspace desta conversa"]
+        for doc in all_conv_docs:
+            lines.append(
+                f"- **{doc['filename']}** (`{doc['file_type']}`, {doc['char_count']} chars): "
+                f"workspace=`{doc['workspace_extracted_rel']}` | path=`{doc['workspace_extracted_abs']}`"
+            )
+        sections.append("\n".join(lines))
+
+    if new_docs:
+        remaining_budget = MAX_CHARS_TOTAL_DOCS
+        doc_blocks: list[str] = ["## Conteúdo dos documentos anexados nesta mensagem"]
+        for doc in new_docs:
+            extracted_path = Path(doc["extracted_path"])
+            text = (
+                extracted_path.read_text(encoding="utf-8", errors="replace")
+                if extracted_path.is_file()
+                else ""
+            )
+            allowed = min(MAX_CHARS_PER_NEW_DOC, remaining_budget)
+            if len(text) <= allowed and allowed > 0:
+                remaining_budget -= len(text)
+                doc_blocks.append(
+                    f"### {doc['filename']} (`{doc['workspace_extracted_rel']}`)\n\n{text}"
+                )
+            else:
+                preview_len = min(TRUNCATED_PREVIEW_CHARS, max(0, remaining_budget))
+                if preview_len == 0:
+                    preview_len = min(TRUNCATED_PREVIEW_CHARS, len(text))
+                remaining_budget = max(0, remaining_budget - preview_len)
+                excerpt = text[:preview_len]
+                doc_blocks.append(
+                    f"### {doc['filename']} (`{doc['workspace_extracted_rel']}`) — Conteúdo extenso ({len(text)} caracteres)\n\n"
+                    f"Primeiros {len(excerpt)} caracteres:\n\n{excerpt}\n\n"
+                    f"> **Instrução:** O arquivo completo está disponível em `{doc['workspace_extracted_rel']}`. "
+                    "Use `Read`, `Grep` ou scripts Python/Bash para ler o restante quando necessário."
+                )
+        sections.append("\n\n".join(doc_blocks))
+
+    sections.append(f"## Solicitação do usuário\n\n{user_message}")
+    return "\n\n---\n\n".join(sections)
+
+
+def _compose_system_prompt(
+    *,
+    project: dict[str, Any] | None = None,
+) -> str | None:
+    if project and (project.get("instructions") or "").strip():
+        return project["instructions"].strip()
+    return None
+
+
+def _build_agent_options(
+    *,
+    model: str | None,
+    resume_session_id: str | None,
+    project: dict[str, Any] | None = None,
+    project_id: str | None = None,
+    permission_mode: str = "default",
+    can_use_tool: Any = None,
+) -> ClaudeAgentOptions:
+    """Constrói ``ClaudeAgentOptions`` com workspace, plugins ativos, MCPs, permissões e ambiente sanitizado."""
+    active_plugin_paths = registry_service.get_active_plugin_paths()
+    system_prompt = _compose_system_prompt(project=project)
+    effective_mode = permission_mode or "default"
+    effective_project_id = project_id or (project.get("id") if project else None)
+
+    use_org_mcps = database.get_use_org_mcps()
+    use_org_registry = database.get_use_org_registry()
+    custom_mcps = mcp_service.build_sdk_mcp_servers(project_id=effective_project_id)
+
+    env = config.build_sanitized_subprocess_env()
+    env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "true" if use_org_mcps else "false"
+
+    allowed_tools = (
+        list(ALL_TOOLS) if effective_mode == "bypassPermissions" else list(READ_ONLY_SAFE_TOOLS)
+    )
+    if effective_mode == "bypassPermissions" and (custom_mcps or use_org_mcps):
+        allowed_tools.append("mcp__*")
+
+    options_kwargs: dict[str, Any] = {
+        "cwd": str(config.AGENT_WORKSPACE_DIR),
+        "cli_path": config.CLAUDE_CLI_PATH,
+        "setting_sources": ["user", "project"] if use_org_registry else ["project"],
+        "plugins": [{"type": "local", "path": str(p)} for p in active_plugin_paths],
+        "allowed_tools": allowed_tools,
+        "permission_mode": effective_mode,
+        "include_partial_messages": True,
+        "resume": resume_session_id,
+        "model": model,
+        "env": env,
+        "system_prompt": system_prompt,
+    }
+    if custom_mcps:
+        options_kwargs["mcp_servers"] = custom_mcps
+    if effective_mode != "dontAsk" and can_use_tool is not None:
+        options_kwargs["can_use_tool"] = can_use_tool
+    return ClaudeAgentOptions(**options_kwargs)
+
+
+def _is_resume_failure(exc: Exception) -> bool:
+    """Identifica se a exceção indica sessão expirada/inexistente no resume."""
+    msg = str(exc).lower()
+    keywords = ("session", "resume", "not found", "expired", "invalid", "no conversation")
+    return any(k in msg for k in keywords)
+
+
+def _snapshot_workspace_files() -> dict[str, tuple[int, int]]:
+    """Tira um snapshot ``{caminho_resolvido: (mtime_ns, size)}`` ignorando ``.claude/`` e ``*/documents/``."""
+    root = config.AGENT_WORKSPACE_DIR
+    if not root.is_dir():
+        return {}
+    snap: dict[str, tuple[int, int]] = {}
+    for entry in root.rglob("*"):
+        if not entry.is_file():
+            continue
+        resolved = entry.resolve()
+        if artifact_service._is_ignored_workspace_path(resolved):
+            continue
+        try:
+            st = resolved.stat()
+            snap[str(resolved)] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    return snap
+
+
+async def stream_chat(
+    *,
+    conversation_id: str | None,
+    message: str,
+    document_ids: list[str] | None = None,
+    model: str | None = None,
+    project_id: str | None = None,
+    user_id: str | None = None,
+    permission_mode: str | None = None,
+) -> AsyncIterator[str]:
+    """Executa o turno do agente e gera eventos SSE estruturados."""
+    config.ensure_directories()
+    config.sanitize_claude_env()
+    registry_service.sync_active_skills()
+
+    current_user = project_service.resolve_user(user_id)
+
+    # 1. Resolver conversa e projeto + checar permissão RBAC antes de qualquer escrita
+    existing_conv: dict[str, Any] | None = None
+    if conversation_id:
+        existing_conv = database.get_conversation(conversation_id)
+        if not existing_conv:
+            yield _sse_event(
+                "error",
+                {"code": "CONVERSATION_NOT_FOUND", "message": "Conversa não encontrada."},
+            )
+            return
+        effective_project_id = existing_conv.get("project_id") or project_id
+    else:
+        effective_project_id = project_id
+
+    project: dict[str, Any] | None = None
+    if effective_project_id:
+        project = database.get_project(effective_project_id)
+        if not project:
+            yield _sse_event(
+                "error",
+                {"code": "PROJECT_NOT_FOUND", "message": "Projeto não encontrado."},
+            )
+            return
+        role = project_service.resolve_project_role(project, current_user["id"])
+        if role is None:
+            yield _sse_event(
+                "error",
+                {"code": "FORBIDDEN", "message": "Você não tem acesso a este projeto."},
+            )
+            return
+        if role == "viewer":
+            yield _sse_event(
+                "error",
+                {
+                    "code": "READ_ONLY",
+                    "message": "Você tem permissão apenas de visualização neste projeto.",
+                },
+            )
+            return
+
+    if existing_conv is not None:
+        conv = existing_conv
+        if model and model != conv.get("model"):
+            conv = database.update_conversation(conversation_id, model=model) or conv
+        if effective_project_id and not conv.get("project_id"):
+            conv = database.update_conversation(conversation_id, project_id=effective_project_id) or conv
+        saved_permission_mode = conv.get("permission_mode") or "default"
+        if permission_mode is not None and permission_mode != saved_permission_mode:
+            conv = database.update_conversation(conversation_id, permission_mode=permission_mode) or conv
+        effective_permission_mode = conv.get("permission_mode") or "default"
+    else:
+        new_conv_id = uuid.uuid4().hex
+        title = message.strip().splitlines()[0][:60] or "Nova Conversa"
+        effective_permission_mode = permission_mode or "default"
+        conv = database.create_conversation(
+            new_conv_id,
+            title=title,
+            model=model,
+            project_id=effective_project_id,
+            owner_id=current_user["id"],
+            permission_mode=effective_permission_mode,
+        )
+
+    conv_id = conv["id"]
+    selected_model = model or conv.get("model")
+
+    # 2. Preparar documentos anexados, vinculados à conversa e vinculados ao projeto
+    requested_doc_ids = list(dict.fromkeys(document_ids or []))
+    attached_docs = database.get_documents_by_ids(requested_doc_ids)
+    if requested_doc_ids:
+        database.link_documents_to_conversation(requested_doc_ids, conv_id)
+
+    all_conv_docs_raw = database.list_documents(conversation_id=conv_id)
+    known_ids = {d["id"] for d in all_conv_docs_raw}
+
+    if effective_project_id:
+        for pdoc in database.list_documents(project_id=effective_project_id):
+            if pdoc["id"] not in known_ids:
+                all_conv_docs_raw.append(pdoc)
+                known_ids.add(pdoc["id"])
+
+    for doc in attached_docs:
+        if doc["id"] not in known_ids:
+            all_conv_docs_raw.append(doc)
+            known_ids.add(doc["id"])
+
+    staged_all = _stage_conversation_documents(conv_id, all_conv_docs_raw)
+    staged_by_id = {d["id"]: d for d in staged_all}
+    staged_new = [staged_by_id[d["id"]] for d in attached_docs if d["id"] in staged_by_id]
+
+    attachments_meta = [
+        {
+            "id": d["id"],
+            "filename": d["filename"],
+            "file_type": d["file_type"],
+            "char_count": d["char_count"],
+        }
+        for d in attached_docs
+    ]
+
+    # 3. Salvar mensagem do usuário no histórico
+    user_msg_id = uuid.uuid4().hex
+    database.add_message(
+        msg_id=user_msg_id,
+        conversation_id=conv_id,
+        role="user",
+        content=message,
+        attachments=attachments_meta,
+    )
+    if conv.get("title") in ("Nova Conversa", "") and message.strip():
+        auto_title = message.strip().splitlines()[0][:60]
+        database.update_conversation(conv_id, title=auto_title)
+
+    # 4. Verificar autenticação via assinatura antes de acionar o SDK
+    auth_status = await auth_service.get_auth_status()
+    if not auth_status.logged_in:
+        yield _sse_event(
+            "error",
+            {
+                "code": "AUTH_REQUIRED",
+                "conversation_id": conv_id,
+                "message": "Assinatura Claude não conectada. Faça login na sua conta Claude antes de conversar.",
+            },
+        )
+        return
+
+    full_prompt = _build_prompt_with_documents(message, staged_new, staged_all)
+    resume_session_id = conv.get("claude_session_id")
+
+    full_text_parts: list[str] = []
+    full_thinking_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    tool_calls_by_id: dict[str, dict[str, Any]] = {}
+    emitted_tool_ids: set[str] = set()
+    pending_write_paths: list[str] = []
+    observed_session_id: str | None = resume_session_id
+
+    before_snapshot = _snapshot_workspace_files()
+    event_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def can_use_tool_callback(
+        tool_name: str,
+        tool_input: dict[str, Any],
+        context: ToolPermissionContext,
+    ) -> PermissionResultAllow | PermissionResultDeny:
+        nonlocal effective_permission_mode
+
+        if effective_permission_mode == "bypassPermissions":
+            return PermissionResultAllow(behavior="allow")
+
+        if tool_name in SESSION_APPROVED_TOOLS.get(conv_id, set()):
+            return PermissionResultAllow(behavior="allow")
+
+        request_id = uuid.uuid4().hex
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+
+        serialized_suggestions: list[dict[str, Any]] = []
+        raw_suggestions = list(getattr(context, "suggestions", None) or [])
+        for sugg in raw_suggestions:
+            try:
+                if hasattr(sugg, "to_dict"):
+                    serialized_suggestions.append(sugg.to_dict())
+                elif isinstance(sugg, dict):
+                    serialized_suggestions.append(sugg)
+            except Exception:
+                continue
+
+        PENDING_PERMISSIONS[request_id] = {
+            "conversation_id": conv_id,
+            "tool_name": tool_name,
+            "future": fut,
+        }
+
+        await event_queue.put(
+            _sse_event(
+                "permission_request",
+                {
+                    "request": {
+                        "id": request_id,
+                        "conversation_id": conv_id,
+                        "tool_name": tool_name,
+                        "tool_input": tool_input,
+                        "title": getattr(context, "title", None),
+                        "display_name": getattr(context, "display_name", None),
+                        "description": getattr(context, "description", None),
+                        "blocked_path": getattr(context, "blocked_path", None),
+                        "decision_reason": getattr(context, "decision_reason", None),
+                        "suggestions": serialized_suggestions,
+                    }
+                },
+            )
+        )
+
+        try:
+            decision_payload = await asyncio.wait_for(fut, timeout=300.0)
+        except asyncio.TimeoutError:
+            decision_payload = {
+                "decision": "deny",
+                "message": "Tempo limite de permissão excedido (300s).",
+            }
+        finally:
+            PENDING_PERMISSIONS.pop(request_id, None)
+
+        decision = str(decision_payload.get("decision") or "deny")
+        custom_message = decision_payload.get("message")
+
+        if decision == "allow_once":
+            await event_queue.put(
+                _sse_event(
+                    "permission_resolved",
+                    {
+                        "request_id": request_id,
+                        "conversation_id": conv_id,
+                        "tool_name": tool_name,
+                        "decision": "allow_once",
+                    },
+                )
+            )
+            return PermissionResultAllow(behavior="allow")
+
+        if decision == "allow_session":
+            SESSION_APPROVED_TOOLS.setdefault(conv_id, set()).add(tool_name)
+            updated_permissions = (
+                raw_suggestions
+                if raw_suggestions
+                else [
+                    PermissionUpdate(
+                        type="addRules",
+                        rules=[PermissionRuleValue(tool_name=tool_name)],
+                        behavior="allow",
+                        destination="session",
+                    )
+                ]
+            )
+            await event_queue.put(
+                _sse_event(
+                    "permission_resolved",
+                    {
+                        "request_id": request_id,
+                        "conversation_id": conv_id,
+                        "tool_name": tool_name,
+                        "decision": "allow_session",
+                    },
+                )
+            )
+            return PermissionResultAllow(
+                behavior="allow",
+                updated_permissions=updated_permissions,
+            )
+
+        if decision == "allow_all_edits":
+            effective_permission_mode = "acceptEdits"
+            database.update_conversation(conv_id, permission_mode="acceptEdits")
+            updated_permissions = [
+                PermissionUpdate(
+                    type="setMode",
+                    mode="acceptEdits",
+                    destination="session",
+                )
+            ]
+            await event_queue.put(
+                _sse_event(
+                    "permission_resolved",
+                    {
+                        "request_id": request_id,
+                        "conversation_id": conv_id,
+                        "tool_name": tool_name,
+                        "decision": "allow_all_edits",
+                        "new_permission_mode": "acceptEdits",
+                    },
+                )
+            )
+            return PermissionResultAllow(
+                behavior="allow",
+                updated_permissions=updated_permissions,
+            )
+
+        if decision == "bypass_all":
+            effective_permission_mode = "bypassPermissions"
+            database.update_conversation(conv_id, permission_mode="bypassPermissions")
+            updated_permissions = [
+                PermissionUpdate(
+                    type="setMode",
+                    mode="bypassPermissions",
+                    destination="session",
+                )
+            ]
+            await event_queue.put(
+                _sse_event(
+                    "permission_resolved",
+                    {
+                        "request_id": request_id,
+                        "conversation_id": conv_id,
+                        "tool_name": tool_name,
+                        "decision": "bypass_all",
+                        "new_permission_mode": "bypassPermissions",
+                    },
+                )
+            )
+            return PermissionResultAllow(
+                behavior="allow",
+                updated_permissions=updated_permissions,
+            )
+
+        deny_msg = str(custom_message or "Permissão negada pelo usuário.")
+        await event_queue.put(
+            _sse_event(
+                "permission_resolved",
+                {
+                    "request_id": request_id,
+                    "conversation_id": conv_id,
+                    "tool_name": tool_name,
+                    "decision": "deny",
+                    "message": deny_msg,
+                },
+            )
+        )
+        return PermissionResultDeny(behavior="deny", message=deny_msg)
+
+    async def _run_sdk_turn(session_to_resume: str | None) -> None:
+        nonlocal observed_session_id
+        use_org_mcps = database.get_use_org_mcps()
+        options = _build_agent_options(
+            model=selected_model,
+            resume_session_id=session_to_resume,
+            project=project,
+            project_id=effective_project_id,
+            permission_mode=effective_permission_mode,
+            can_use_tool=can_use_tool_callback,
+        )
+        turn_streamed_text = False
+        turn_streamed_thinking = False
+
+        async with ClaudeSDKClient(options=options) as client:
+            ACTIVE_CLIENTS[conv_id] = client
+            try:
+                if use_org_mcps:
+                    disabled_org = mcp_service.get_disabled_org_mcp_names()
+                    for srv_name in disabled_org:
+                        try:
+                            await client.toggle_mcp_server(srv_name, False)
+                        except Exception:
+                            pass
+                await client.query(full_prompt)
+                async for sdk_msg in client.receive_response():
+                    if isinstance(sdk_msg, StreamEvent):
+                        ev = sdk_msg.event or {}
+                        if sdk_msg.session_id:
+                            observed_session_id = sdk_msg.session_id
+                        if ev.get("type") == "content_block_delta":
+                            delta = ev.get("delta") or {}
+                            d_type = delta.get("type")
+                            if d_type == "text_delta" and delta.get("text"):
+                                chunk = str(delta["text"])
+                                turn_streamed_text = True
+                                full_text_parts.append(chunk)
+                                await event_queue.put(
+                                    _sse_event("text_delta", {"delta": chunk, "conversation_id": conv_id})
+                                )
+                            elif d_type == "thinking_delta" and delta.get("thinking"):
+                                chunk = str(delta["thinking"])
+                                turn_streamed_thinking = True
+                                full_thinking_parts.append(chunk)
+                                await event_queue.put(
+                                    _sse_event("thinking_delta", {"delta": chunk, "conversation_id": conv_id})
+                                )
+
+                    elif isinstance(sdk_msg, AssistantMessage):
+                        if sdk_msg.session_id:
+                            observed_session_id = sdk_msg.session_id
+                        for block in sdk_msg.content:
+                            if isinstance(block, ThinkingBlock):
+                                if not turn_streamed_thinking and block.thinking:
+                                    full_thinking_parts.append(block.thinking)
+                                    await event_queue.put(
+                                        _sse_event(
+                                            "thinking_delta",
+                                            {"delta": block.thinking, "conversation_id": conv_id},
+                                        )
+                                    )
+                            elif isinstance(block, TextBlock):
+                                if not turn_streamed_text and block.text:
+                                    full_text_parts.append(block.text)
+                                    await event_queue.put(
+                                        _sse_event(
+                                            "text_delta",
+                                            {"delta": block.text, "conversation_id": conv_id},
+                                        )
+                                    )
+                            elif isinstance(block, ToolUseBlock):
+                                if block.name in ("Write", "Edit") and isinstance(block.input, dict):
+                                    fp = block.input.get("file_path")
+                                    if isinstance(fp, str) and fp.strip():
+                                        pending_write_paths.append(fp.strip())
+                                if block.id not in emitted_tool_ids:
+                                    emitted_tool_ids.add(block.id)
+                                    entry = {
+                                        "id": block.id,
+                                        "name": block.name,
+                                        "input": block.input,
+                                        "status": "running",
+                                        "output": None,
+                                        "is_error": False,
+                                    }
+                                    tool_calls.append(entry)
+                                    tool_calls_by_id[block.id] = entry
+                                    await event_queue.put(
+                                        _sse_event(
+                                            "tool_use",
+                                            {
+                                                "id": block.id,
+                                                "name": block.name,
+                                                "input": block.input,
+                                                "conversation_id": conv_id,
+                                            },
+                                        )
+                                    )
+                        turn_streamed_text = False
+                        turn_streamed_thinking = False
+
+                    elif isinstance(sdk_msg, UserMessage):
+                        if isinstance(sdk_msg.content, list):
+                            for block in sdk_msg.content:
+                                if isinstance(block, ToolResultBlock):
+                                    entry = tool_calls_by_id.get(block.tool_use_id)
+                                    if entry is not None:
+                                        entry["output"] = block.content
+                                        entry["is_error"] = bool(block.is_error)
+                                        entry["status"] = "error" if block.is_error else "completed"
+                                    await event_queue.put(
+                                        _sse_event(
+                                            "tool_result",
+                                            {
+                                                "tool_use_id": block.tool_use_id,
+                                                "content": block.content,
+                                                "is_error": bool(block.is_error),
+                                                "conversation_id": conv_id,
+                                            },
+                                        )
+                                    )
+
+                    elif isinstance(sdk_msg, SystemMessage):
+                        if sdk_msg.subtype == "init" and isinstance(sdk_msg.data, dict):
+                            observed_session_id = sdk_msg.data.get("session_id") or observed_session_id
+
+                    elif isinstance(sdk_msg, ResultMessage):
+                        observed_session_id = sdk_msg.session_id or observed_session_id
+                        if not full_text_parts and sdk_msg.result and not sdk_msg.is_error:
+                            full_text_parts.append(sdk_msg.result)
+                            await event_queue.put(
+                                _sse_event(
+                                    "text_delta",
+                                    {"delta": sdk_msg.result, "conversation_id": conv_id},
+                                )
+                            )
+                        if sdk_msg.is_error and sdk_msg.errors and not full_text_parts:
+                            await event_queue.put(
+                                _sse_event(
+                                    "error",
+                                    {
+                                        "code": "AGENT_ERROR",
+                                        "conversation_id": conv_id,
+                                        "message": "; ".join(sdk_msg.errors),
+                                    },
+                                )
+                            )
+            finally:
+                ACTIVE_CLIENTS.pop(conv_id, None)
+
+    turn_failed = False
+
+    async def _sdk_worker() -> None:
+        nonlocal observed_session_id, turn_failed
+        try:
+            try:
+                await _run_sdk_turn(resume_session_id)
+            except Exception as exc:
+                # Fallback automático se o resume falhar por sessão expirada antes de emitir conteúdo
+                if resume_session_id and not full_text_parts and not tool_calls and _is_resume_failure(exc):
+                    database.update_conversation(conv_id, clear_session_id=True)
+                    observed_session_id = None
+                    await _run_sdk_turn(None)
+                else:
+                    raise
+        except Exception as exc:
+            turn_failed = True
+            await event_queue.put(
+                _sse_event(
+                    "error",
+                    {
+                        "code": "AGENT_EXECUTION_ERROR",
+                        "conversation_id": conv_id,
+                        "message": f"Erro durante execução do agente: {exc}",
+                    },
+                )
+            )
+        finally:
+            await event_queue.put(None)
+
+    worker_task = asyncio.create_task(_sdk_worker())
+    try:
+        while True:
+            item = await event_queue.get()
+            if item is None:
+                break
+            yield item
+        await worker_task
+    except BaseException:
+        if not worker_task.done():
+            worker_task.cancel()
+        raise
+
+    if turn_failed:
+        return
+
+    if observed_session_id:
+        database.update_conversation(conv_id, claude_session_id=observed_session_id)
+
+    assistant_content = "".join(full_text_parts)
+    assistant_thinking = "".join(full_thinking_parts)
+    assistant_msg_id = uuid.uuid4().hex
+    database.add_message(
+        msg_id=assistant_msg_id,
+        conversation_id=conv_id,
+        role="assistant",
+        content=assistant_content,
+        thinking=assistant_thinking,
+        tool_calls=tool_calls,
+    )
+
+    # 5. Registrar artefatos produzidos via Write/Edit ou diff no workspace
+    after_snapshot = _snapshot_workspace_files()
+    candidate_paths: list[Path] = []
+    seen_resolved: set[str] = set()
+
+    for raw_fp in pending_write_paths:
+        resolved = artifact_service._resolve_candidate_path(raw_fp)
+        key = str(resolved)
+        if key not in seen_resolved:
+            seen_resolved.add(key)
+            candidate_paths.append(resolved)
+
+    for path_str, meta in after_snapshot.items():
+        if path_str not in before_snapshot or before_snapshot[path_str] != meta:
+            if path_str not in seen_resolved:
+                seen_resolved.add(path_str)
+                candidate_paths.append(Path(path_str))
+
+    for candidate in candidate_paths:
+        if not candidate.is_file():
+            continue
+        if not artifact_service.is_path_allowed(candidate):
+            continue
+        if artifact_service._is_ignored_workspace_path(candidate):
+            continue
+        art = artifact_service.register_artifact_from_file(
+            candidate,
+            conversation_id=conv_id,
+            project_id=effective_project_id,
+            message_id=assistant_msg_id,
+        )
+        yield _sse_event(
+            "artifact",
+            {"artifact": art.model_dump(), "conversation_id": conv_id},
+        )
+
+    imported_skills = registry_service.import_workspace_skills_to_store()
+    if imported_skills:
+        registry_service.sync_active_skills()
+        yield _sse_event(
+            "registry_updated",
+            {"skills_imported": imported_skills, "conversation_id": conv_id},
+        )
+
+    yield _sse_event(
+        "done",
+        {
+            "conversation_id": conv_id,
+            "message_id": assistant_msg_id,
+            "session_id": observed_session_id,
+        },
+    )

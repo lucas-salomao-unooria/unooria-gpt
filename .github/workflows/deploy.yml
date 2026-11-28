@@ -1,0 +1,85 @@
+name: deploy
+
+# Push na main -> build das duas imagens e deploy no Cloud Run (dev).
+# Sem etapa de verificacao: so build e deploy.
+#
+# A infra (servicos, envs, segredos, banco, bucket, LB) e do Terraform da
+# Fundacao Plataforma Unooria (`unooria_gpt.tf`). Aqui so se troca a IMAGEM:
+# `gcloud run deploy --image` preserva o resto da configuracao do servico.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Dois pushes seguidos nao publicam em paralelo (o backend tem uma instancia so).
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT: entre-redes-dev
+  REGION: us-east1
+  REGISTRY: us-east1-docker.pkg.dev/entre-redes-dev/plataforma-unooria-dev
+  WIF_PROVIDER: projects/250979926981/locations/global/workloadIdentityPools/plataforma-unooria-dev-gh-pool/providers/github-oidc
+  DEPLOY_SA: plataforma-unooria-dev-deploye@entre-redes-dev.iam.gserviceaccount.com
+  # Endereco publico (LB de entreredes-dev). O front e construido com o basePath
+  # e a URL do backend fixados no bundle.
+  PUBLIC_ORIGIN: https://entreredes-dev.unooria.com
+  BASE_PATH: /unooriagpt
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC para o Workload Identity Federation (sem chave JSON)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: backend
+            service: unooria-gpt-backend-dev
+          - app: frontend
+            service: unooria-gpt-frontend-dev
+    env:
+      IMAGE: us-east1-docker.pkg.dev/entre-redes-dev/plataforma-unooria-dev/unooria-gpt-${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Autenticar no Google Cloud (WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Autenticar o Docker no Artifact Registry
+        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+
+      - name: Build e push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.app }}
+          file: ${{ matrix.app }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          build-args: |
+            NEXT_PUBLIC_BASE_PATH=${{ env.BASE_PATH }}
+            NEXT_PUBLIC_API_URL=${{ env.PUBLIC_ORIGIN }}${{ env.BASE_PATH }}/backend
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,scope=${{ matrix.app }},mode=max
+
+      - name: Deploy no Cloud Run
+        run: |
+          gcloud run deploy "${{ matrix.service }}" \
+            --image "${IMAGE}:${GITHUB_SHA}" \
+            --region "$REGION" \
+            --project "$GCP_PROJECT" \
+            --quiet

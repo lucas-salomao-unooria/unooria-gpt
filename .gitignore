@@ -1,0 +1,26 @@
+# Segredos e configuracao local — NUNCA versionar (repo publico)
+.env
+.env.*
+!.env.example
+
+# Estado de runtime do backend (banco SQLite local, token da assinatura Claude,
+# documentos enviados, skills/plugins instalados, workspace do agente)
+backend/data/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / Next
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# SO / editores
+.DS_Store
+.vscode/
+.idea/

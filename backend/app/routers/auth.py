@@ -1,0 +1,54 @@
+"""Rotas de autenticação por assinatura do Claude Code."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Body
+
+from app.schemas import (
+    AuthLoginRequest,
+    AuthLoginResponse,
+    AuthLogoutResponse,
+    AuthModelsResponse,
+    AuthStatusResponse,
+    AuthTokenRequest,
+)
+from app.services import auth_service
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+@router.get("/status", response_model=AuthStatusResponse)
+async def auth_status() -> AuthStatusResponse:
+    """Retorna o status atual da assinatura Claude e disponibilidade do CLI."""
+    return await auth_service.get_auth_status()
+
+
+@router.get("/models", response_model=AuthModelsResponse)
+async def auth_models(refresh: bool = False) -> AuthModelsResponse:
+    """Lista os modelos disponíveis na assinatura Claude do usuário."""
+    return await auth_service.get_available_models(force_refresh=refresh)
+
+
+@router.post("/login", response_model=AuthLoginResponse)
+async def auth_login(payload: AuthLoginRequest | None = Body(default=None)) -> AuthLoginResponse:
+    """Inicia o fluxo de login por assinatura via ``claude auth login --claudeai``."""
+    email = payload.email if payload else None
+    return await auth_service.start_subscription_login(email=email)
+
+
+@router.post("/setup-token", response_model=AuthLoginResponse)
+async def auth_setup_token() -> AuthLoginResponse:
+    """Abre um console interativo para gerar token OAuth de longa duração via ``claude setup-token``."""
+    return await auth_service.start_setup_token()
+
+
+@router.post("/token", response_model=AuthStatusResponse)
+async def auth_save_token(payload: AuthTokenRequest) -> AuthStatusResponse:
+    """Salva o token OAuth de assinatura gerado via ``claude setup-token``."""
+    return await auth_service.save_subscription_oauth_token(payload.oauth_token)
+
+
+@router.post("/logout", response_model=AuthLogoutResponse)
+async def auth_logout() -> AuthLogoutResponse:
+    """Encerra a sessão de assinatura no Claude CLI e limpa token salvo."""
+    return await auth_service.logout_subscription()

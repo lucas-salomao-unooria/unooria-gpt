@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: postgres-unooria
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-unooria}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-unooria_dev_password}
+      POSTGRES_DB: ${DB_NAME:-unooria_gpt}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - unooria_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-unooria} -d ${DB_NAME:-unooria_gpt}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: unooria-gpt-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ./backend/.env
+    environment:
+      PORT: 8000
+      DATABASE_URL: postgresql://${DB_USER:-unooria}:${DB_PASSWORD:-unooria_dev_password}@postgres:5432/${DB_NAME:-unooria_gpt}
+      FRONTEND_URL: http://localhost:3000
+      CORS_ALLOWED_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+    ports:
+      - "8000:8000"
+    volumes:
+      - unooria_backend_data:/app/app/data
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    container_name: unooria-gpt-frontend
+    depends_on:
+      - backend
+    env_file:
+      - ./frontend/.env.local
+    environment:
+      PORT: 3000
+    ports:
+      - "3000:3000"
+
+volumes:
+  unooria_pgdata:
+  unooria_backend_data:
