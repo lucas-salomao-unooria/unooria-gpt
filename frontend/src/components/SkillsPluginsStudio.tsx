@@ -109,6 +109,21 @@ export function SkillsPluginsStudio({
   onOrgRegistryChange,
 }: SkillsPluginsStudioProps) {
   const [activeTab, setActiveTab] = useState<StudioTab>("catalog");
+  const [refreshingAll, setRefreshingAll] = useState(false);
+
+  // "Atualizar" do topo: catálogo local + registro da org. O ícone gira enquanto
+  // os dois rodam, por no mínimo 400 ms, para o clique sempre ter retorno visível
+  // (do cache, a resposta chega antes de dar para ver a animação).
+  const handleRefreshAll = async () => {
+    if (refreshingAll) return;
+    setRefreshingAll(true);
+    const minSpin = new Promise((resolve) => setTimeout(resolve, 400));
+    try {
+      await Promise.allSettled([onRefreshRegistry(), onRefreshOrgRegistry(false), minSpin]);
+    } finally {
+      setRefreshingAll(false);
+    }
+  };
   const [searchQuery, setSearchQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<"all" | PackageKind>("all");
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -1031,13 +1046,14 @@ export function SkillsPluginsStudio({
             </button>
             <button
               type="button"
-              onClick={() => {
-                void onRefreshRegistry();
-                void onRefreshOrgRegistry(false);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors"
+              onClick={() => void handleRefreshAll()}
+              disabled={refreshingAll}
+              aria-busy={refreshingAll}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors disabled:opacity-60"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${refreshingAll ? "animate-spin" : ""}`}
+              />
               Atualizar
             </button>
           </div>
