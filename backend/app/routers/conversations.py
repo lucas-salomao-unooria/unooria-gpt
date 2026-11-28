@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import shutil
 import uuid
-from typing import Any
+from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -165,6 +167,49 @@ async def delete_conversation(
     return {"deleted": True, "id": conv_id}
 
 
+SSE_KEEPALIVE_SECONDS = 15.0
+
+
+async def _with_sse_keepalive(
+    events: AsyncIterator[str], interval: float = SSE_KEEPALIVE_SECONDS
+) -> AsyncIterator[str]:
+    """Repassa os eventos do agente e, a cada ``interval`` s sem nenhum, manda um comentário SSE.
+
+    A Cloudflare na frente do LB derruba a resposta que fica ~100 s sem bytes, e o
+    navegador mostra "network error" no meio de uma ferramenta demorada (um Bash
+    longo não emite nada até terminar). A linha ``: keep-alive`` é comentário no
+    protocolo SSE: o frontend só lê linhas ``data:`` e a ignora.
+
+    A leitura pendente do agente NÃO é cancelada no timeout: a mesma task segue
+    viva entre um keep-alive e outro.
+    """
+    iterator = events.__aiter__()
+    pending: asyncio.Task[str] | None = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(iterator.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=interval)
+            if not done:
+                yield ": keep-alive\n\n"
+                continue
+            task, pending = pending, None
+            try:
+                item = task.result()
+            except StopAsyncIteration:
+                return
+            yield item
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            with contextlib.suppress(BaseException):
+                await pending
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            with contextlib.suppress(BaseException):
+                await aclose()
+
+
 @router.post("/api/chat/stream")
 async def chat_stream(
     payload: ChatStreamRequest,
@@ -172,7 +217,7 @@ async def chat_stream(
 ) -> StreamingResponse:
     """Executa uma mensagem no agente Claude e transmite os eventos via SSE."""
     return StreamingResponse(
-        agent_service.stream_chat(
+        _with_sse_keepalive(agent_service.stream_chat(
             conversation_id=payload.conversation_id,
             message=payload.message,
             document_ids=payload.document_ids,
@@ -180,7 +225,7 @@ async def chat_stream(
             project_id=payload.project_id,
             user_id=current_user["id"],
             permission_mode=payload.permission_mode,
-        ),
+        )),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
