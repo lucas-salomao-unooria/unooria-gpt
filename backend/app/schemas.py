@@ -37,6 +37,14 @@ class AuthLoginCodeRequest(BaseModel):
     code: str
 
 
+class SlashCommandOut(BaseModel):
+    """Comando ``/`` disponível (comando do Claude Code, de plugin ou skill)."""
+
+    name: str
+    description: str = ""
+    argument_hint: str | None = None
+
+
 class AuthLoginResponse(BaseModel):
     started: bool
     auth_url: str | None = None

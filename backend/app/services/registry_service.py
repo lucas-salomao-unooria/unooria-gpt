@@ -1507,6 +1507,10 @@ def invalidate_org_registry_cache() -> None:
     _ORG_CLI_CACHE["marketplaces_json"] = None
     _ORG_CLI_CACHE["marketplaces_text"] = None
     _ORG_CLI_CACHE["expires_at"] = 0.0
+    # Plugin instalado/removido muda também os comandos `/` e skills da conta.
+    from app.services import auth_service as _auth_service
+
+    _auth_service.invalidate_models_cache()
 
 
 def _marketplace_slug(name: str) -> str:
@@ -1898,6 +1902,55 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
                         updated_at=entry.get("updatedAt"),
                     )
                 )
+
+    # 2b. Plugins instalados pelo usuário a partir de marketplaces da organização
+    # ("Instalar da Org"). Depois de instalado o plugin sai do `--available` e não
+    # é sincronizado (não está em `plugins/synced`): sem este passo ele sumia da
+    # tela, com as skills dele, apesar de habilitado e carregado nas conversas.
+    for item in cli_installed_raw:
+        item_id = str(item.get("id") or "").strip()
+        if not item_id or "@" not in item_id or item_id.endswith("@synced"):
+            continue
+        p_name, mp_name = item_id.split("@", 1)
+        is_org_mp = (
+            mp_name.startswith("claudeai-")
+            or mp_name in org_mp_cli_names
+            or mp_name in org_mp_display_names
+        )
+        if not is_org_mp or item_id in seen_plugin_ids or p_name in seen_plugin_names:
+            continue
+        install_path_raw = str(item.get("installPath") or "").strip()
+        install_dir = Path(install_path_raw) if install_path_raw else None
+        if install_dir is not None and not install_dir.is_dir():
+            install_dir = None
+        description = ""
+        if install_dir is not None:
+            manifest_file = install_dir / ".claude-plugin" / "plugin.json"
+            try:
+                manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+                if isinstance(manifest, dict):
+                    description = str(manifest.get("description") or "").strip()
+            except Exception:
+                description = ""
+        seen_plugin_ids.add(item_id)
+        seen_plugin_names.add(p_name)
+        plugins.append(
+            OrgPluginOut(
+                id=item_id,
+                name=p_name,
+                description=description,
+                version=str(item.get("version") or "").strip(),
+                origin=mp_name,
+                scope=str(item.get("scope") or "user"),
+                status="installed",
+                installation_preference=None,
+                enabled=bool(item.get("enabled", True)),
+                skills_included=_list_plugin_skills(install_dir),
+                install_path=str(install_dir) if install_dir else None,
+                marketplace_name=mp_name,
+                updated_at=item.get("lastUpdated") or item.get("installedAt"),
+            )
+        )
 
     # 3. Plugins disponíveis nos marketplaces da organização (via --available --json)
     for avail in cli_available_raw:

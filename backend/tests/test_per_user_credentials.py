@@ -65,3 +65,4 @@ def test_pastas_sincronizadas_da_org_seguem_o_usuario(monkeypatch, tmp_path):
         assert design_service._synced_plugins_dir() == home_a / "plugins" / "synced"
     finally:
         config.CURRENT_USER_ID.reset(tok)
+

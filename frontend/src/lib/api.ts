@@ -7,6 +7,7 @@ import type {
   AuthLogoutResponse,
   AuthModelsResponse,
   AuthStatus,
+  SlashCommand,
   ChatStreamEvent,
   ConversationDetail,
   ConversationSummary,
@@ -479,6 +480,12 @@ export async function loginAuth(
     method: "POST",
     body: JSON.stringify({ email: email ?? null }),
   });
+}
+
+export async function getSlashCommands(refresh = false): Promise<SlashCommand[]> {
+  return requestJson<SlashCommand[]>(
+    `/api/auth/commands${refresh ? "?refresh=true" : ""}`
+  );
 }
 
 export async function submitLoginCode(code: string): Promise<AuthStatus> {

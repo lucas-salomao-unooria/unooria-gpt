@@ -3179,3 +3179,46 @@ def test_postgresql_real_connection_and_sqlite_migration(
         database.close_pools()
         with psycopg.connect(pg_dsn, autocommit=True) as admin_conn:
             admin_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_plugin_instalado_da_org_aparece_com_skills(client, monkeypatch, tmp_path):
+    """Plugin instalado por "Instalar da Org" sai do --available e não é synced:
+    a visão da org precisa listá-lo como instalado, com as skills."""
+    import asyncio
+    import json as _json
+
+    from app.services import registry_service
+
+    plugin_dir = tmp_path / "cache" / "claudeai-org-mp" / "meu-plugin" / "0001"
+    (plugin_dir / ".claude-plugin").mkdir(parents=True)
+    (plugin_dir / ".claude-plugin" / "plugin.json").write_text(
+        _json.dumps({"name": "meu-plugin", "description": "Plugin da org"}), encoding="utf-8"
+    )
+    for skill in ("skill-a", "skill-b"):
+        (plugin_dir / "skills" / skill).mkdir(parents=True)
+        (plugin_dir / "skills" / skill / "SKILL.md").write_text(
+            f"---\nname: {skill}\ndescription: x\n---\n", encoding="utf-8"
+        )
+
+    async def fake_meta(force_refresh: bool = False):
+        return {
+            "installed": [{
+                "id": "meu-plugin@claudeai-org-mp", "version": "0001", "scope": "user",
+                "enabled": True, "installPath": str(plugin_dir),
+            }],
+            "available": [],
+            "marketplaces_json": [],
+            "marketplaces_text": "",
+        }
+
+    monkeypatch.setattr(registry_service, "_fetch_org_cli_metadata", fake_meta)
+    monkeypatch.setattr(registry_service, "_synced_plugins_dir", lambda: tmp_path / "nada")
+    monkeypatch.setattr(registry_service, "_synced_skills_dir", lambda: tmp_path / "nada")
+    monkeypatch.setattr(registry_service, "_user_skills_dir", lambda: tmp_path / "nada")
+
+    overview = asyncio.run(registry_service.get_org_registry_overview())
+    plugin = next(p for p in overview.plugins if p.name == "meu-plugin")
+    assert plugin.status == "installed"
+    assert plugin.enabled is True
+    assert plugin.description == "Plugin da org"
+    assert sorted(plugin.skills_included) == ["skill-a", "skill-b"]

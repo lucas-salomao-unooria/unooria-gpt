@@ -20,6 +20,7 @@ from app.schemas import (
     AuthLogoutResponse,
     AuthModelsResponse,
     AuthStatusResponse,
+    SlashCommandOut,
     SubscriptionModelOut,
 )
 
@@ -33,6 +34,8 @@ _BACKGROUND_LOGIN_PROCS: dict[str, list[subprocess.Popen[Any] | asyncio.subproce
 _PENDING_CODE_LOGINS: dict[str, asyncio.subprocess.Process] = {}
 _MODELS_CACHE_TTL_SECONDS = 300.0
 _MODELS_CACHE: dict[str, dict[str, Any]] = {}
+# Resposta do `initialize` do CLI (modelos, comandos e skills), por conta Claude.
+_SERVER_INFO_CACHE = config.PerUserCache({"info": None, "expires_at": 0.0})
 
 
 def _models_cache() -> dict[str, Any]:
@@ -81,6 +84,78 @@ def invalidate_models_cache() -> None:
     cache = _models_cache()
     cache["response"] = None
     cache["expires_at"] = 0.0
+    _SERVER_INFO_CACHE["info"] = None
+    _SERVER_INFO_CACHE["expires_at"] = 0.0
+
+
+async def _get_server_info(force_refresh: bool = False) -> dict[str, Any] | None:
+    """``initialize`` do CLI com as mesmas fontes das conversas (usuário, projeto e plugins locais).
+
+    Uma consulta só alimenta a lista de modelos e a de comandos ``/``; fica em cache
+    por usuário. ``None`` quando o CLI não responde (sem login, por exemplo).
+    """
+    now_mono = time.monotonic()
+    if (
+        not force_refresh
+        and _SERVER_INFO_CACHE.get("info") is not None
+        and now_mono < float(_SERVER_INFO_CACHE.get("expires_at") or 0.0)
+    ):
+        return _SERVER_INFO_CACHE["info"]
+
+    cli_path = _resolve_cli_path()
+    if not cli_path:
+        return None
+
+    from app.services import registry_service  # import tardio: registry_service importa este módulo
+
+    plugins = [
+        {"type": "local", "path": str(path)} for path in registry_service.get_active_plugin_paths()
+    ]
+
+    async def _fetch() -> dict[str, Any] | None:
+        opts = ClaudeAgentOptions(
+            cwd=str(config.AGENT_WORKSPACE_DIR),
+            cli_path=cli_path,
+            setting_sources=["user", "project"],
+            plugins=plugins,
+            env=config.build_sanitized_subprocess_env(),
+        )
+        async with ClaudeSDKClient(options=opts) as client:
+            return await client.get_server_info()
+
+    try:
+        info = await asyncio.wait_for(_fetch(), timeout=20.0)
+    except Exception:
+        return None
+    if isinstance(info, dict):
+        _SERVER_INFO_CACHE["info"] = info
+        _SERVER_INFO_CACHE["expires_at"] = time.monotonic() + _MODELS_CACHE_TTL_SECONDS
+        return info
+    return None
+
+
+async def get_slash_commands(force_refresh: bool = False) -> list[SlashCommandOut]:
+    """Comandos ``/`` da conta do usuário: comandos do Claude Code, de plugins e skills."""
+    info = await _get_server_info(force_refresh)
+    raw = (info or {}).get("commands") or []
+    seen: set[str] = set()
+    commands: list[SlashCommandOut] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip().lstrip("/")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        commands.append(
+            SlashCommandOut(
+                name=name,
+                description=str(item.get("description") or "").strip(),
+                argument_hint=str(item.get("argumentHint") or "").strip() or None,
+            )
+        )
+    commands.sort(key=lambda c: c.name.lower())
+    return commands
 
 
 def _resolve_cli_path() -> str | None:
@@ -514,23 +589,8 @@ async def get_available_models(force_refresh: bool = False) -> AuthModelsRespons
     if not force_refresh and isinstance(cached, AuthModelsResponse) and now_mono < expires_at:
         return cached
 
-    cli_path = _resolve_cli_path()
-    if not cli_path:
-        return _build_fallback_models_response()
-
-    async def _fetch_info() -> dict[str, Any] | None:
-        opts = ClaudeAgentOptions(
-            cwd=str(config.AGENT_WORKSPACE_DIR),
-            cli_path=cli_path,
-            setting_sources=["user", "project"],
-            env=config.build_sanitized_subprocess_env(),
-        )
-        async with ClaudeSDKClient(options=opts) as client:
-            return await client.get_server_info()
-
-    try:
-        info = await asyncio.wait_for(_fetch_info(), timeout=12.0)
-    except Exception:
+    info = await _get_server_info(force_refresh)
+    if info is None:
         return _build_fallback_models_response()
 
     raw_models = (info or {}).get("models") or []

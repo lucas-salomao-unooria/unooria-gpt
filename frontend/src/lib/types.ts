@@ -13,6 +13,13 @@ export interface AuthStatus {
   cli_version: string | null;
 }
 
+/** Comando `/` da conta Claude do usuário (Claude Code, plugin ou skill). */
+export interface SlashCommand {
+  name: string;
+  description: string;
+  argument_hint: string | null;
+}
+
 export interface AuthLoginResponse {
   started: boolean;
   auth_url: string | null;

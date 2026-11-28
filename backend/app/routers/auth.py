@@ -12,6 +12,7 @@ from app.schemas import (
     AuthModelsResponse,
     AuthStatusResponse,
     AuthTokenRequest,
+    SlashCommandOut,
 )
 from app.services import auth_service
 
@@ -28,6 +29,12 @@ async def auth_status() -> AuthStatusResponse:
 async def auth_models(refresh: bool = False) -> AuthModelsResponse:
     """Lista os modelos disponíveis na assinatura Claude do usuário."""
     return await auth_service.get_available_models(force_refresh=refresh)
+
+
+@router.get("/commands", response_model=list[SlashCommandOut])
+async def auth_commands(refresh: bool = False) -> list[SlashCommandOut]:
+    """Lista os comandos ``/`` (Claude Code, plugins e skills) da conta Claude do usuário."""
+    return await auth_service.get_slash_commands(force_refresh=refresh)
 
 
 @router.post("/login", response_model=AuthLoginResponse)

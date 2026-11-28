@@ -24,12 +24,34 @@ import {
   X,
 } from "lucide-react";
 import { useVoiceInput } from "@/components/useVoiceInput";
+import { getSlashCommands } from "@/lib/api";
 import { ACCEPTED_DOCUMENT_ACCEPT, MODEL_OPTIONS } from "@/lib/templates";
 import type {
   DocumentOut,
   PermissionMode,
+  SlashCommand,
   SubscriptionModelOption,
 } from "@/lib/types";
+
+const SLASH_MENU_LIMIT = 50;
+
+/** Ordena: nome que começa com a busca > trecho do nome (após `plugin:`) > descrição. */
+function filterSlashCommands(commands: SlashCommand[], query: string): SlashCommand[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return commands.slice(0, SLASH_MENU_LIMIT);
+  const scored: Array<{ cmd: SlashCommand; score: number }> = [];
+  for (const cmd of commands) {
+    const name = cmd.name.toLowerCase();
+    const shortName = name.includes(":") ? name.split(":").pop() ?? name : name;
+    let score = -1;
+    if (name.startsWith(q) || shortName.startsWith(q)) score = 0;
+    else if (name.includes(q)) score = 1;
+    else if (cmd.description.toLowerCase().includes(q)) score = 2;
+    if (score >= 0) scored.push({ cmd, score });
+  }
+  scored.sort((a, b) => a.score - b.score || a.cmd.name.localeCompare(b.cmd.name));
+  return scored.slice(0, SLASH_MENU_LIMIT).map((s) => s.cmd);
+}
 
 interface PermissionModeOption {
   id: PermissionMode;
@@ -128,6 +150,63 @@ export function Composer({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
 
+  // --- Menu de comandos `/` (como no Claude Code) ---
+  // Abre quando o texto começa com `/` e ainda não tem espaço (o nome do comando
+  // está sendo digitado). A lista vem da conta Claude do usuário e é buscada uma
+  // vez, no primeiro `/`.
+  const [slashCommands, setSlashCommands] = useState<SlashCommand[] | null>(null);
+  const [slashLoading, setSlashLoading] = useState(false);
+  const [slashError, setSlashError] = useState<string | null>(null);
+  // O item destacado vale só para a busca em que foi escolhido: mudou o texto,
+  // volta para o primeiro (sem efeito para zerar).
+  const [slashSelection, setSlashSelection] = useState({ query: "", index: 0 });
+  const [slashDismissedFor, setSlashDismissedFor] = useState<string | null>(null);
+  const slashListRef = useRef<HTMLDivElement | null>(null);
+  const slashRequestedRef = useRef(false);
+
+  const slashQuery = /^\/\S*$/.test(value) ? value.slice(1) : null;
+  const slashMenuOpen = slashQuery !== null && slashDismissedFor !== value;
+  const slashFiltered =
+    slashMenuOpen && slashCommands ? filterSlashCommands(slashCommands, slashQuery ?? "") : [];
+  const slashIndex = slashSelection.query === slashQuery ? slashSelection.index : 0;
+  const setSlashIndex = (next: (current: number) => number) =>
+    setSlashSelection({ query: slashQuery ?? "", index: next(slashIndex) });
+
+  const loadSlashCommands = () => {
+    if (slashRequestedRef.current) return;
+    slashRequestedRef.current = true;
+    setSlashLoading(true);
+    setSlashError(null);
+    getSlashCommands()
+      .then((cmds) => setSlashCommands(cmds))
+      .catch((err) => {
+        slashRequestedRef.current = false;
+        setSlashError(err instanceof Error ? err.message : "Não foi possível carregar os comandos.");
+      })
+      .finally(() => setSlashLoading(false));
+  };
+
+  const handleTextChange = (next: string) => {
+    if (next.startsWith("/")) loadSlashCommands();
+    onChange(next);
+  };
+
+  useEffect(() => {
+    const list = slashListRef.current;
+    const active = list?.querySelector<HTMLElement>(`[data-slash-index="${slashIndex}"]`);
+    active?.scrollIntoView({ block: "nearest" });
+  }, [slashIndex]);
+
+  const applySlashCommand = (cmd: SlashCommand) => {
+    onChange(`/${cmd.name} `);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const retrySlashCommands = () => {
+    setSlashCommands(null);
+    loadSlashCommands();
+  };
+
   useEffect(() => {
     valueRef.current = value;
   }, [value]);
@@ -192,7 +271,80 @@ export function Composer({
 
   return (
     <div className="w-full max-w-[48rem] mx-auto px-3 sm:px-4 pb-4 pt-2">
-      <div className="rounded-[28px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus-within:border-[var(--accent)]/60 shadow-sm transition-colors px-4 pt-3 pb-2.5">
+      <div className="relative rounded-[28px] bg-[var(--bg-surface)] border border-[var(--border-subtle)] focus-within:border-[var(--accent)]/60 shadow-sm transition-colors px-4 pt-3 pb-2.5">
+        {/* Menu de comandos `/` */}
+        {slashMenuOpen && (
+          <div
+            className="absolute left-0 right-0 bottom-full mb-2 z-30 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] shadow-lg overflow-hidden"
+            role="listbox"
+            aria-label="Comandos disponíveis"
+          >
+            <div className="px-3.5 py-2 text-[11px] font-medium uppercase tracking-wide text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+              Comandos e skills
+            </div>
+            <div ref={slashListRef} className="max-h-72 overflow-y-auto py-1">
+              {slashLoading && (
+                <div className="flex items-center gap-2 px-3.5 py-3 text-xs text-[var(--text-secondary)]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Carregando comandos da sua conta Claude…
+                </div>
+              )}
+              {!slashLoading && slashError && (
+                <div className="flex items-center justify-between gap-2 px-3.5 py-3 text-xs text-[var(--danger)]">
+                  <span>{slashError}</span>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={retrySlashCommands}
+                    className="underline shrink-0"
+                  >
+                    Tentar de novo
+                  </button>
+                </div>
+              )}
+              {!slashLoading && !slashError && slashCommands && slashFiltered.length === 0 && (
+                <div className="px-3.5 py-3 text-xs text-[var(--text-secondary)]">
+                  {slashCommands.length === 0
+                    ? "Nenhum comando disponível. Conecte sua conta Claude em Assinatura."
+                    : "Nenhum comando encontrado."}
+                </div>
+              )}
+              {!slashLoading &&
+                slashFiltered.map((cmd, idx) => (
+                  <button
+                    key={cmd.name}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === slashIndex}
+                    data-slash-index={idx}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onMouseEnter={() => setSlashIndex(() => idx)}
+                    onClick={() => applySlashCommand(cmd)}
+                    className={`w-full text-left px-3.5 py-2 flex flex-col gap-0.5 transition-colors ${
+                      idx === slashIndex ? "bg-[var(--bg-hover)]" : ""
+                    }`}
+                  >
+                    <span className="flex items-baseline gap-2 min-w-0">
+                      <span className="font-mono text-[13px] text-[var(--text-primary)] truncate">
+                        /{cmd.name}
+                      </span>
+                      {cmd.argument_hint && (
+                        <span className="font-mono text-[11px] text-[var(--text-secondary)] truncate">
+                          {cmd.argument_hint}
+                        </span>
+                      )}
+                    </span>
+                    {cmd.description && (
+                      <span className="text-xs text-[var(--text-secondary)] line-clamp-1">
+                        {cmd.description}
+                      </span>
+                    )}
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
+
         {/* Chips de documentos anexados */}
         {attachedDocs.length > 0 && (
           <div className="flex flex-wrap gap-1.5 mb-2.5">
@@ -248,8 +400,32 @@ export function Composer({
           ref={textareaRef}
           rows={1}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => handleTextChange(e.target.value)}
           onKeyDown={(e) => {
+            if (slashMenuOpen && !e.nativeEvent.isComposing) {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setSlashDismissedFor(value);
+                return;
+              }
+              if (slashFiltered.length > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setSlashIndex((i) => (i + 1) % slashFiltered.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setSlashIndex((i) => (i - 1 + slashFiltered.length) % slashFiltered.length);
+                  return;
+                }
+                if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+                  e.preventDefault();
+                  applySlashCommand(slashFiltered[Math.min(slashIndex, slashFiltered.length - 1)]);
+                  return;
+                }
+              }
+            }
             if (
               e.key === "Enter" &&
               !e.shiftKey &&
@@ -259,7 +435,7 @@ export function Composer({
               if (canSend) onSend();
             }
           }}
-          placeholder="Peça por texto, clique no microfone para falar ou anexe documentos/áudios..."
+          placeholder="Peça por texto, digite / para comandos e skills, fale pelo microfone ou anexe documentos..."
           className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/70 focus:outline-none max-h-[210px] overflow-y-auto"
         />
 

@@ -216,6 +216,11 @@ def _build_prompt_with_documents(
                 )
         sections.append("\n\n".join(doc_blocks))
 
+    # Comando `/` (skill, comando de plugin): o Claude Code só o reconhece no INÍCIO
+    # do prompt. O contexto dos documentos vai depois, como parte dos argumentos.
+    if user_message.lstrip().startswith("/"):
+        return "\n\n---\n\n".join([user_message.strip(), *sections])
+
     sections.append(f"## Solicitação do usuário\n\n{user_message}")
     return "\n\n---\n\n".join(sections)
 
