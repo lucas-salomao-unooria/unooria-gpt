@@ -125,7 +125,7 @@ Publicado em **https://entreredes-dev.unooria.com/unooriagpt**.
 | Frontend | Cloud Run `unooria-gpt-frontend-dev` (Next com `basePath=/unooriagpt`) |
 | Backend | Cloud Run `unooria-gpt-backend-dev`, atrás de `/unooriagpt/backend` (o LB remove o prefixo) |
 | Banco | Database `unooria_gpt` na instância Cloud SQL da plataforma (IP privado) |
-| Dados (`backend/app/data`) | Bucket GCS montado no contêiner: token da assinatura, documentos, skills, plugins e workspace |
+| Dados (`backend/data`, `/app/data` no contêiner) | Bucket GCS montado no contêiner: token da assinatura, documentos, skills, plugins e workspace |
 
 - **Infra**: Terraform da Fundação Plataforma Unooria (`unooria_gpt.tf`): serviços, variáveis de ambiente, segredos, banco, bucket e rotas do load balancer.
 - **CI/CD** (`.github/workflows/deploy.yml`): cada push na `main` gera as duas imagens, publica no Artifact Registry e faz `gcloud run deploy`, trocando só a imagem. A autenticação é por Workload Identity Federation (sem chave).

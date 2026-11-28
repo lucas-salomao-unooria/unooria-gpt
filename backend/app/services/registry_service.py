@@ -39,9 +39,18 @@ from app.schemas import (
     ValidationResult,
 )
 
-_SYNCED_PLUGINS_DIR: Path = Path.home() / ".claude" / "plugins" / "synced"
-_SYNCED_SKILLS_DIR: Path = Path.home() / ".claude" / "skills" / "synced"
-_USER_SKILLS_DIR: Path = Path.home() / ".claude" / "skills"
+# Resolvidos por chamada (e não na importação): no modo multiusuário a pasta do
+# Claude é a do usuário da requisição (``config.claude_home()``).
+def _synced_plugins_dir() -> Path:
+    return config.claude_home() / "plugins" / "synced"
+
+
+def _synced_skills_dir() -> Path:
+    return config.claude_home() / "skills" / "synced"
+
+
+def _user_skills_dir() -> Path:
+    return config.claude_home() / "skills"
 _ORG_CLI_CACHE_TTL_SECONDS = 60.0
 _ORG_CLI_CACHE = config.PerUserCache({
     "installed": None,
@@ -1750,8 +1759,8 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
     org_mp_cli_names: set[str] = set()
     org_mp_display_names: set[str] = set()
 
-    if _SYNCED_PLUGINS_DIR.is_dir():
-        for bucket in sorted(_SYNCED_PLUGINS_DIR.iterdir()):
+    if _synced_plugins_dir().is_dir():
+        for bucket in sorted(_synced_plugins_dir().iterdir()):
             if not bucket.is_dir():
                 continue
             mp_file = bucket / ".marketplaces.json"
@@ -1801,13 +1810,13 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
                     )
                 )
 
-    # 2. Plugins sincronizados (_SYNCED_PLUGINS_DIR/*/manifest.json)
+    # 2. Plugins sincronizados (_synced_plugins_dir()/*/manifest.json)
     plugins: list[OrgPluginOut] = []
     seen_plugin_names: set[str] = set()
     seen_plugin_ids: set[str] = set()
 
-    if _SYNCED_PLUGINS_DIR.is_dir():
-        for bucket in sorted(_SYNCED_PLUGINS_DIR.iterdir()):
+    if _synced_plugins_dir().is_dir():
+        for bucket in sorted(_synced_plugins_dir().iterdir()):
             if not bucket.is_dir():
                 continue
             manifest_file = bucket / "manifest.json"
@@ -1926,12 +1935,12 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
             )
         )
 
-    # 4. Skills sincronizadas (_SYNCED_SKILLS_DIR/*/manifest.json) + Skills de usuário (_USER_SKILLS_DIR)
+    # 4. Skills sincronizadas (_synced_skills_dir()/*/manifest.json) + Skills de usuário (_user_skills_dir())
     skills: list[OrgSkillOut] = []
     seen_skill_names: set[str] = set()
 
-    if _SYNCED_SKILLS_DIR.is_dir():
-        for bucket in sorted(_SYNCED_SKILLS_DIR.iterdir()):
+    if _synced_skills_dir().is_dir():
+        for bucket in sorted(_synced_skills_dir().iterdir()):
             if not bucket.is_dir():
                 continue
             manifest_file = bucket / "manifest.json"
@@ -1967,8 +1976,8 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
                     )
                 )
 
-    if _USER_SKILLS_DIR.is_dir():
-        for entry in sorted(_USER_SKILLS_DIR.iterdir()):
+    if _user_skills_dir().is_dir():
+        for entry in sorted(_user_skills_dir().iterdir()):
             if not entry.is_dir() or entry.name in {".trash", "synced"} or entry.name.startswith("."):
                 continue
             skill_md_path = entry / "SKILL.md"

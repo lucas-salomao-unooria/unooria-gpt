@@ -31,8 +31,8 @@ RUN uv sync --frozen --no-dev
 # Copia código da aplicação
 COPY app ./app
 
-# Garante diretório de dados/workspace gravável (no Cloud Run: /app/app/data)
-RUN mkdir -p /app/app/data/documents /app/app/data/skills_store /app/app/data/plugins_store /app/app/data/agent_workspace
+# Garante diretório de dados/workspace gravável (= config.DATA_DIR; no Cloud Run é o volume GCS)
+RUN mkdir -p /app/data/documents /app/data/skills_store /app/data/plugins_store /app/data/agent_workspace
 
 EXPOSE 8080
 

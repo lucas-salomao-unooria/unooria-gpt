@@ -51,7 +51,9 @@ from app.services import (
 
 CLAUDE_DESIGN_MCP_URL = "https://api.anthropic.com/v1/design/mcp"
 CLAUDE_DESIGN_MCP_NAME = "claude-design"
-_SYNCED_PLUGINS_DIR: Path = Path.home() / ".claude" / "plugins" / "synced"
+def _synced_plugins_dir() -> Path:
+    """Plugins da org sincronizados pelo CLI do usuário atual (ver ``config.claude_home``)."""
+    return config.claude_home() / "plugins" / "synced"
 _CLAUDE_DESIGN_PROBE_TTL_SECONDS = 60.0
 _CLAUDE_DESIGN_PROBE_CACHE: dict[str, Any] = {
     "connection": None,
@@ -246,7 +248,7 @@ def discover_org_design_systems(
     plugins_root: Path | None = None,
 ) -> tuple[list[ClaudeDesignCatalogItemOut], list[str]]:
     """Descobre design systems reais da organização nos plugins sincronizados do Claude."""
-    root = plugins_root if plugins_root is not None else _SYNCED_PLUGINS_DIR
+    root = plugins_root if plugins_root is not None else _synced_plugins_dir()
     if not root.is_dir():
         return ([], [])
 

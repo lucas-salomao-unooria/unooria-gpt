@@ -48,3 +48,20 @@ def test_modo_conta_unica_mantem_comportamento(monkeypatch, tmp_path):
         assert config.current_credentials_key() == "__global__"
     finally:
         config.CURRENT_USER_ID.reset(tok)
+
+
+def test_pastas_sincronizadas_da_org_seguem_o_usuario(monkeypatch, tmp_path):
+    from app.services import design_service, registry_service
+
+    monkeypatch.setenv("CLAUDE_CREDENTIALS_PER_USER", "true")
+    monkeypatch.setattr(config, "CLAUDE_USERS_DIR", tmp_path / "claude-users")
+
+    tok = config.CURRENT_USER_ID.set("user-a")
+    try:
+        home_a = tmp_path / "claude-users" / "user-a" / "config"
+        assert registry_service._synced_plugins_dir() == home_a / "plugins" / "synced"
+        assert registry_service._synced_skills_dir() == home_a / "skills" / "synced"
+        assert registry_service._user_skills_dir() == home_a / "skills"
+        assert design_service._synced_plugins_dir() == home_a / "plugins" / "synced"
+    finally:
+        config.CURRENT_USER_ID.reset(tok)

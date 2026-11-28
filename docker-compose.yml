@@ -35,7 +35,7 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      - unooria_backend_data:/app/app/data
+      - unooria_backend_data:/app/data
 
   frontend:
     build:

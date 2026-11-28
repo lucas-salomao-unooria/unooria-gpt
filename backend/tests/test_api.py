@@ -1864,7 +1864,7 @@ def test_design_overview_systems_sessions_and_handoff_zip(
     """Testa overview do Design Studio, CRUD de design systems/sessões e exportação do ZIP de handoff."""
     mcp_service.invalidate_org_mcp_cache()
     design_service.invalidate_design_probe_cache()
-    monkeypatch.setattr(design_service, "_SYNCED_PLUGINS_DIR", tmp_path / "empty_synced")
+    monkeypatch.setattr(design_service, "_synced_plugins_dir", lambda: tmp_path / "empty_synced")
     monkeypatch.setattr(mcp_service, "_resolve_cli_path", lambda: "claude")
     monkeypatch.setattr(design_service.auth_service, "_resolve_cli_path", lambda: None)
 
@@ -2197,7 +2197,7 @@ def test_design_consent_and_sync_endpoints(
     assert captured_queries[-1] == "/design-revoke"
     assert database.get_design_consent_status() == "revoked"
     design_service.invalidate_design_probe_cache()
-    monkeypatch.setattr(design_service, "_SYNCED_PLUGINS_DIR", Path("Z:/nao-existe-synced"))
+    monkeypatch.setattr(design_service, "_synced_plugins_dir", lambda: Path("Z:/nao-existe-synced"))
     monkeypatch.setattr(design_service.auth_service, "_resolve_cli_path", lambda: None)
     assert client.get("/api/design/overview").json()["consent_status"] == "revoked"
 
@@ -2247,7 +2247,7 @@ Fotografia de 16/11/2026: os 2 DS do Claude Design, sincronizados do Storybook d
     (new_ref / "design-systems.md").write_text(real_md_content, encoding="utf-8")
     (bucket_dir / "produto-missao-entre-redes~g2").mkdir(parents=True, exist_ok=True)
 
-    monkeypatch.setattr(design_service, "_SYNCED_PLUGINS_DIR", synced_root)
+    monkeypatch.setattr(design_service, "_synced_plugins_dir", lambda: synced_root)
     monkeypatch.setattr(mcp_service, "_resolve_cli_path", lambda: "claude")
 
     def fake_mcp_list_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
@@ -2747,9 +2747,9 @@ def test_org_registry_overview_settings_and_import(
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(registry_service, "_SYNCED_PLUGINS_DIR", synced_plugins_root)
-    monkeypatch.setattr(registry_service, "_SYNCED_SKILLS_DIR", synced_skills_root)
-    monkeypatch.setattr(registry_service, "_USER_SKILLS_DIR", user_skills_root)
+    monkeypatch.setattr(registry_service, "_synced_plugins_dir", lambda: synced_plugins_root)
+    monkeypatch.setattr(registry_service, "_synced_skills_dir", lambda: synced_skills_root)
+    monkeypatch.setattr(registry_service, "_user_skills_dir", lambda: user_skills_root)
     monkeypatch.setattr(registry_service, "_resolve_cli_path", lambda: "claude")
 
     cli_calls: list[list[str]] = []

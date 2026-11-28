@@ -250,3 +250,13 @@ class PerUserCache:
 
     def get(self, name: str, default: Any = None) -> Any:
         return self._current().get(name, default)
+
+
+def claude_home() -> Path:
+    """Pasta de dados do Claude CLI do usuário atual.
+
+    É onde o CLI sincroniza os plugins e skills da organização (``plugins/synced``,
+    ``skills/synced``) e guarda as skills do usuário. No modo multiusuário é o
+    ``CLAUDE_CONFIG_DIR`` da pessoa; no modo conta única, o ``~/.claude`` de sempre.
+    """
+    return current_claude_config_dir() or (Path.home() / ".claude")
