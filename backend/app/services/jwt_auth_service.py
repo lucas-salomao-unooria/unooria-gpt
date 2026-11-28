@@ -109,7 +109,9 @@ async def require_authenticated_user(
     raw_token = extract_token_from_request(request, token)
     if not raw_token:
         if not config.is_auth_required():
-            return database.get_default_org_user()
+            default_user = database.get_default_org_user()
+            config.CURRENT_USER_ID.set(str(default_user.get("id") or "") or None)
+            return default_user
         raise HTTPException(status_code=401, detail="Autenticação obrigatória via JWT.")
 
     payload = decode_access_token(raw_token)
@@ -120,4 +122,7 @@ async def require_authenticated_user(
     user = database.get_org_user(sub)
     if not user:
         raise HTTPException(status_code=401, detail="Usuário do token não encontrado.")
+    # Credencial do Claude por usuário (config.CURRENT_USER_ID): os subprocessos do
+    # CLI desta requisição rodam com a conta Claude de quem a fez.
+    config.CURRENT_USER_ID.set(str(user.get("id") or sub))
     return user

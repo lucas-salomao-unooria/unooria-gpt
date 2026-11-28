@@ -481,6 +481,13 @@ export async function loginAuth(
   });
 }
 
+export async function submitLoginCode(code: string): Promise<AuthStatus> {
+  return requestJson<AuthStatus>("/api/auth/login/code", {
+    method: "POST",
+    body: JSON.stringify({ code }),
+  });
+}
+
 export async function startSetupToken(): Promise<AuthLoginResponse> {
   return requestJson<AuthLoginResponse>("/api/auth/setup-token", {
     method: "POST",

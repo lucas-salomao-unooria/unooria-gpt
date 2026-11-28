@@ -682,7 +682,7 @@ def test_subscription_token_rejects_api_key_and_saves_oauth_token(
             return 0
 
     dummy_proc = DummyProc()
-    auth_service._BACKGROUND_LOGIN_PROCS.append(dummy_proc)  # type: ignore[arg-type]
+    auth_service._login_procs().append(dummy_proc)  # type: ignore[arg-type]
     r_logout = client.post("/api/auth/logout")
     assert r_logout.status_code == 200
     assert dummy_proc.terminated is True

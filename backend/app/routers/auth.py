@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body
 
 from app.schemas import (
+    AuthLoginCodeRequest,
     AuthLoginRequest,
     AuthLoginResponse,
     AuthLogoutResponse,
@@ -34,6 +35,12 @@ async def auth_login(payload: AuthLoginRequest | None = Body(default=None)) -> A
     """Inicia o fluxo de login por assinatura via ``claude auth login --claudeai``."""
     email = payload.email if payload else None
     return await auth_service.start_subscription_login(email=email)
+
+
+@router.post("/login/code", response_model=AuthStatusResponse)
+async def auth_login_code(payload: AuthLoginCodeRequest) -> AuthStatusResponse:
+    """Conclui o login por assinatura entregando ao CLI o código de autorização do Claude."""
+    return await auth_service.submit_subscription_login_code(payload.code)
 
 
 @router.post("/setup-token", response_model=AuthLoginResponse)

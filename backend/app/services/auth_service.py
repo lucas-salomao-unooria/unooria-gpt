@@ -24,12 +24,25 @@ from app.schemas import (
 )
 
 _URL_PATTERN = re.compile(r"https://[^\s\"'<>]+")
-_BACKGROUND_LOGIN_PROCS: list[subprocess.Popen[Any] | asyncio.subprocess.Process] = []
+# Tudo que é da conta Claude é por usuário (``config.current_credentials_key()``):
+# os processos de login pendentes e o cache de modelos. No modo de conta única a
+# chave é sempre ``__global__`` e o comportamento é o de antes.
+_BACKGROUND_LOGIN_PROCS: dict[str, list[subprocess.Popen[Any] | asyncio.subprocess.Process]] = {}
+# Login sem navegador no servidor (Cloud Run): o ``claude auth login`` fica
+# esperando, no stdin, o código que a página da Anthropic mostra ao usuário.
+_PENDING_CODE_LOGINS: dict[str, asyncio.subprocess.Process] = {}
 _MODELS_CACHE_TTL_SECONDS = 300.0
-_MODELS_CACHE: dict[str, Any] = {
-    "response": None,
-    "expires_at": 0.0,
-}
+_MODELS_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _models_cache() -> dict[str, Any]:
+    return _MODELS_CACHE.setdefault(
+        config.current_credentials_key(), {"response": None, "expires_at": 0.0}
+    )
+
+
+def _login_procs() -> list[subprocess.Popen[Any] | asyncio.subprocess.Process]:
+    return _BACKGROUND_LOGIN_PROCS.setdefault(config.current_credentials_key(), [])
 
 FALLBACK_SUBSCRIPTION_MODELS: list[SubscriptionModelOut] = [
     SubscriptionModelOut(
@@ -65,8 +78,9 @@ FALLBACK_SUBSCRIPTION_MODELS: list[SubscriptionModelOut] = [
 
 def invalidate_models_cache() -> None:
     """Invalida o cache em memória da lista de modelos da assinatura."""
-    _MODELS_CACHE["response"] = None
-    _MODELS_CACHE["expires_at"] = 0.0
+    cache = _models_cache()
+    cache["response"] = None
+    cache["expires_at"] = 0.0
 
 
 def _resolve_cli_path() -> str | None:
@@ -85,17 +99,16 @@ def _is_proc_running(proc: Any) -> bool:
 
 def _cleanup_finished_login_procs() -> None:
     """Remove referências a processos de login que já terminaram."""
-    global _BACKGROUND_LOGIN_PROCS
-    _BACKGROUND_LOGIN_PROCS = [
-        proc for proc in _BACKGROUND_LOGIN_PROCS if _is_proc_running(proc)
-    ]
+    key = config.current_credentials_key()
+    _BACKGROUND_LOGIN_PROCS[key] = [proc for proc in _login_procs() if _is_proc_running(proc)]
 
 
 def terminate_pending_login_procs() -> int:
-    """Encerra processos ``claude auth login``/``setup-token`` anteriores ainda pendentes."""
-    global _BACKGROUND_LOGIN_PROCS
+    """Encerra processos ``claude auth login``/``setup-token`` pendentes DO USUÁRIO ATUAL."""
     terminated = 0
-    for proc in list(_BACKGROUND_LOGIN_PROCS):
+    key = config.current_credentials_key()
+    _PENDING_CODE_LOGINS.pop(key, None)
+    for proc in list(_login_procs()):
         if not _is_proc_running(proc):
             continue
         try:
@@ -112,7 +125,7 @@ def terminate_pending_login_procs() -> int:
                 terminated += 1
             except Exception:
                 pass
-    _BACKGROUND_LOGIN_PROCS = []
+    _BACKGROUND_LOGIN_PROCS[key] = []
     return terminated
 
 
@@ -264,7 +277,7 @@ async def start_subscription_login(email: str | None = None) -> AuthLoginRespons
 
     if os.name == "nt":
         proc = _spawn_windows_console_process(cmd, env)
-        _BACKGROUND_LOGIN_PROCS.append(proc)
+        _login_procs().append(proc)
         await asyncio.sleep(0.25)
         if proc.poll() is not None and proc.returncode != 0:
             return AuthLoginResponse(
@@ -283,11 +296,12 @@ async def start_subscription_login(email: str | None = None) -> AuthLoginRespons
 
     proc_async = await asyncio.create_subprocess_exec(
         *cmd,
+        stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
     )
-    _BACKGROUND_LOGIN_PROCS.append(proc_async)
+    _login_procs().append(proc_async)
 
     found_urls: list[str] = []
     collected_lines: list[str] = []
@@ -325,6 +339,20 @@ async def start_subscription_login(email: str | None = None) -> AuthLoginRespons
             message=f"Falha ao iniciar login da assinatura Claude: {detail}",
         )
 
+    if auth_url:
+        # Sem navegador no servidor, o retorno do OAuth é a página da Anthropic que
+        # mostra um código; o CLI o espera no stdin (``submit_subscription_login_code``).
+        _PENDING_CODE_LOGINS[config.current_credentials_key()] = proc_async
+        return AuthLoginResponse(
+            started=True,
+            auth_url=auth_url,
+            needs_code=True,
+            message=(
+                "Autorize o acesso na aba do Claude que foi aberta e cole aqui o código "
+                "exibido no final."
+            ),
+        )
+
     return AuthLoginResponse(
         started=True,
         auth_url=auth_url,
@@ -332,6 +360,48 @@ async def start_subscription_login(email: str | None = None) -> AuthLoginRespons
             "Fluxo de login iniciado. Conclua a autenticação na janela aberta do Claude."
         ),
     )
+
+
+async def submit_subscription_login_code(raw_code: str) -> AuthStatusResponse:
+    """Entrega ao ``claude auth login`` pendente o código de autorização colado pelo usuário."""
+    code = (raw_code or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail="Cole o código exibido pela página do Claude.")
+
+    key = config.current_credentials_key()
+    proc = _PENDING_CODE_LOGINS.get(key)
+    if proc is None or proc.returncode is not None:
+        _PENDING_CODE_LOGINS.pop(key, None)
+        raise HTTPException(
+            status_code=409,
+            detail="O login expirou ou não foi iniciado. Clique em Conectar e tente de novo.",
+        )
+
+    try:
+        out_b, err_b = await asyncio.wait_for(
+            proc.communicate((code + "\n").encode("utf-8")), timeout=60.0
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise HTTPException(status_code=504, detail="O Claude CLI não respondeu ao código a tempo.")
+    finally:
+        _PENDING_CODE_LOGINS.pop(key, None)
+
+    if proc.returncode != 0:
+        output = " ".join(
+            part.decode("utf-8", errors="replace").strip() for part in (out_b, err_b) if part
+        )
+        detail = output.split("Login failed:")[-1].strip() if "Login failed:" in output else output
+        raise HTTPException(
+            status_code=400,
+            detail=f"O Claude recusou o código. {detail[-300:]}".strip(),
+        )
+
+    # Login completo (escopos de perfil, org, MCP e plugins): o token de
+    # ``setup-token`` salvo antes, se houver, teria precedência e o anularia.
+    config.save_oauth_token(None)
+    invalidate_models_cache()
+    return await get_auth_status()
 
 
 async def start_setup_token() -> AuthLoginResponse:
@@ -351,7 +421,7 @@ async def start_setup_token() -> AuthLoginResponse:
     if os.name == "nt":
         cmd = ["cmd.exe", "/k", f'"{cli_path}" setup-token']
         proc = _spawn_windows_console_process(cmd, env)
-        _BACKGROUND_LOGIN_PROCS.append(proc)
+        _login_procs().append(proc)
         return AuthLoginResponse(
             started=True,
             auth_url=None,
@@ -438,8 +508,9 @@ def _build_fallback_models_response() -> AuthModelsResponse:
 async def get_available_models(force_refresh: bool = False) -> AuthModelsResponse:
     """Consulta os modelos reais disponíveis na assinatura Claude via ``ClaudeSDKClient.get_server_info()``."""
     now_mono = time.monotonic()
-    cached = _MODELS_CACHE.get("response")
-    expires_at = float(_MODELS_CACHE.get("expires_at") or 0.0)
+    cache = _models_cache()
+    cached = cache.get("response")
+    expires_at = float(cache.get("expires_at") or 0.0)
     if not force_refresh and isinstance(cached, AuthModelsResponse) and now_mono < expires_at:
         return cached
 
@@ -510,6 +581,6 @@ async def get_available_models(force_refresh: bool = False) -> AuthModelsRespons
         default_model=default_id,
         source="subscription",
     )
-    _MODELS_CACHE["response"] = response
-    _MODELS_CACHE["expires_at"] = time.monotonic() + _MODELS_CACHE_TTL_SECONDS
+    cache["response"] = response
+    cache["expires_at"] = time.monotonic() + _MODELS_CACHE_TTL_SECONDS
     return response

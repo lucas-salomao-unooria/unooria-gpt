@@ -21,6 +21,7 @@ import {
   logoutAuth,
   saveSubscriptionToken,
   startSetupToken,
+  submitLoginCode,
 } from "@/lib/api";
 import type { AuthStatus } from "@/lib/types";
 
@@ -43,6 +44,10 @@ export function SubscriptionModal({
   const [loggingOut, setLoggingOut] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [authUrl, setAuthUrl] = useState<string | null>(null);
+  // Login no servidor (Cloud Run): a página do Claude mostra um código que volta pra cá.
+  const [needsCode, setNeedsCode] = useState(false);
+  const [loginCode, setLoginCode] = useState("");
+  const [submittingCode, setSubmittingCode] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -123,13 +128,24 @@ export function SubscriptionModal({
     setConnecting(true);
     setErrorMsg(null);
     setStatusMessage(null);
+    setNeedsCode(false);
+    setLoginCode("");
+    // A aba abre AQUI, ainda dentro do clique: depois do `await` o navegador
+    // trataria o window.open como pop-up e o bloquearia.
+    const loginTab =
+      typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
     try {
       const res = await loginAuth(emailInput.trim() || null);
       if (res.auth_url) {
         setAuthUrl(res.auth_url);
+        if (loginTab) {
+          loginTab.location.href = res.auth_url;
+        }
       } else {
         setAuthUrl(null);
+        loginTab?.close();
       }
+      setNeedsCode(Boolean(res.needs_code));
       setStatusMessage(
         res.message ||
           "Fluxo de autenticação iniciado. Conclua o login na janela aberta."
@@ -140,6 +156,7 @@ export function SubscriptionModal({
         await handleRefresh();
       }
     } catch (err) {
+      loginTab?.close();
       setErrorMsg(
         err instanceof Error
           ? err.message
@@ -147,6 +164,36 @@ export function SubscriptionModal({
       );
     } finally {
       setConnecting(false);
+    }
+  };
+
+  const handleSubmitCode = async () => {
+    const code = loginCode.trim();
+    if (!code) {
+      setErrorMsg("Cole o código exibido pela página do Claude.");
+      return;
+    }
+    setSubmittingCode(true);
+    setErrorMsg(null);
+    setStatusMessage(null);
+    try {
+      const updated = await submitLoginCode(code);
+      onAuthChanged(updated);
+      stopPolling();
+      setNeedsCode(false);
+      setLoginCode("");
+      setAuthUrl(null);
+      setStatusMessage(
+        updated.logged_in
+          ? "Conta Claude conectada com sucesso!"
+          : "O código foi aceito, mas a sessão ainda não aparece. Clique em atualizar."
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Não foi possível concluir o login."
+      );
+    } finally {
+      setSubmittingCode(false);
     }
   };
 
@@ -368,9 +415,9 @@ export function SubscriptionModal({
               </button>
 
               <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                Abre a janela oficial do Claude Code e o seu navegador externo
-                padrão. Conclua a autorização no navegador externo (não feche a
-                janela preta do terminal até o login terminar).
+                Abre o login oficial do Claude em uma nova aba, com a sua conta
+                (e a da sua organização). Se a página exibir um código no final,
+                cole-o aqui para concluir.
               </p>
             </div>
           )}
@@ -388,6 +435,37 @@ export function SubscriptionModal({
               >
                 Parar
               </button>
+            </div>
+          )}
+
+          {needsCode && (
+            <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--accent)]/40 p-4 space-y-3">
+              <p className="text-xs font-medium text-[var(--text-primary)]">
+                Autorize o acesso na aba do Claude e cole aqui o código exibido no final:
+              </p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={loginCode}
+                  onChange={(e) => setLoginCode(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void handleSubmitCode();
+                  }}
+                  placeholder="Código de autorização"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="flex-1 min-w-0 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3.5 py-2.5 text-sm font-mono text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSubmitCode()}
+                  disabled={submittingCode || !loginCode.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                >
+                  {submittingCode && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Concluir
+                </button>
+              </div>
             </div>
           )}
 

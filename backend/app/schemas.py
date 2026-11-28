@@ -33,9 +33,15 @@ class AuthTokenRequest(BaseModel):
     oauth_token: str
 
 
+class AuthLoginCodeRequest(BaseModel):
+    code: str
+
+
 class AuthLoginResponse(BaseModel):
     started: bool
     auth_url: str | None = None
+    # True quando o login precisa do código exibido pela página do Claude (servidor sem navegador).
+    needs_code: bool = False
     message: str
 
 

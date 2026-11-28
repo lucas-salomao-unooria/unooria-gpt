@@ -43,13 +43,13 @@ _SYNCED_PLUGINS_DIR: Path = Path.home() / ".claude" / "plugins" / "synced"
 _SYNCED_SKILLS_DIR: Path = Path.home() / ".claude" / "skills" / "synced"
 _USER_SKILLS_DIR: Path = Path.home() / ".claude" / "skills"
 _ORG_CLI_CACHE_TTL_SECONDS = 60.0
-_ORG_CLI_CACHE: dict[str, Any] = {
+_ORG_CLI_CACHE = config.PerUserCache({
     "installed": None,
     "available": None,
     "marketplaces_json": None,
     "marketplaces_text": None,
     "expires_at": 0.0,
-}
+})
 
 _ORG_MARKETPLACE_CLI_RE = re.compile(r"^[a-zA-Z0-9._/-]+$")
 _ORG_PLUGIN_SPEC_RE = re.compile(r"^[a-zA-Z0-9._/@-]+$")

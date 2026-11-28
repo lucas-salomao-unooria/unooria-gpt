@@ -27,11 +27,11 @@ from app.schemas import (
 )
 
 _ORG_MCP_CACHE_TTL_SECONDS = 90.0
-_ORG_MCP_CACHE: dict[str, Any] = {
+_ORG_MCP_CACHE = config.PerUserCache({
     "items": None,
     "cached_at": None,
     "expires_at": 0.0,
-}
+})
 
 
 def _resolve_cli_path() -> str | None:

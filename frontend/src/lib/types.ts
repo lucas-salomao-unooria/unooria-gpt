@@ -16,6 +16,8 @@ export interface AuthStatus {
 export interface AuthLoginResponse {
   started: boolean;
   auth_url: string | null;
+  /** O login precisa do código exibido pela página do Claude (servidor sem navegador). */
+  needs_code?: boolean;
   message: string;
 }
 

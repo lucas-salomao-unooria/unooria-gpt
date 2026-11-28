@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+from contextvars import ContextVar
+from typing import Any
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -26,13 +29,60 @@ CLAUDE_CLI_PATH = shutil.which("claude") or r"C:\Users\salom\.local\bin\claude.e
 
 ENV_VARS_TO_STRIP = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 
+# --- Credenciais do Claude por usuário (multiusuário) ---
+# Com ``CLAUDE_CREDENTIALS_PER_USER=true`` (Cloud Run), cada usuário da aplicação
+# conecta a PRÓPRIA conta Claude: o CLI roda com ``CLAUDE_CONFIG_DIR`` em
+# ``data/claude-users/<id>/config`` e o token de ``setup-token`` (fallback) fica em
+# ``data/claude-users/<id>/subscription_token.json``. Desligado (padrão local), vale
+# o comportamento de sempre: uma conta só, no ``~/.claude`` da máquina.
+#
+# O usuário da requisição entra por ``CURRENT_USER_ID``, gravado pela dependência
+# de autenticação (``jwt_auth_service.require_authenticated_user``). ContextVar
+# acompanha a requisição inteira, inclusive tasks criadas nela e ``to_thread``.
+CLAUDE_USERS_DIR = DATA_DIR / "claude-users"
+CURRENT_USER_ID: ContextVar[str | None] = ContextVar("current_user_id", default=None)
+
+
+def claude_credentials_per_user() -> bool:
+    """Indica se cada usuário usa a própria credencial do Claude."""
+    return os.getenv("CLAUDE_CREDENTIALS_PER_USER", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def current_credentials_key() -> str:
+    """Chave de isolamento das credenciais: o usuário atual ou ``__global__``."""
+    uid = CURRENT_USER_ID.get() if claude_credentials_per_user() else None
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", uid) if uid else "__global__"
+
+
+def _user_credentials_dir() -> Path | None:
+    key = current_credentials_key()
+    if key == "__global__":
+        return None
+    return CLAUDE_USERS_DIR / key
+
+
+def current_claude_config_dir() -> Path | None:
+    """``CLAUDE_CONFIG_DIR`` do usuário atual (criado sob demanda), ou ``None`` no modo global."""
+    base = _user_credentials_dir()
+    if base is None:
+        return None
+    cfg = base / "config"
+    cfg.mkdir(parents=True, exist_ok=True)
+    return cfg
+
+
+def _subscription_token_path() -> Path:
+    base = _user_credentials_dir()
+    return base / "subscription_token.json" if base is not None else SUBSCRIPTION_TOKEN_PATH
+
 
 def load_saved_oauth_token() -> str | None:
-    """Lê o token OAuth de assinatura salvo localmente em ``SUBSCRIPTION_TOKEN_PATH``."""
+    """Lê o token OAuth de assinatura salvo (do usuário atual no modo multiusuário)."""
+    token_path = _subscription_token_path()
     try:
-        if not SUBSCRIPTION_TOKEN_PATH.is_file():
+        if not token_path.is_file():
             return None
-        data = json.loads(SUBSCRIPTION_TOKEN_PATH.read_text(encoding="utf-8"))
+        data = json.loads(token_path.read_text(encoding="utf-8"))
         token = data.get("oauth_token") if isinstance(data, dict) else None
         if isinstance(token, str) and token.strip():
             return token.strip()
@@ -42,21 +92,28 @@ def load_saved_oauth_token() -> str | None:
 
 
 def save_oauth_token(token: str | None) -> None:
-    """Salva ou remove o token OAuth de assinatura em ``SUBSCRIPTION_TOKEN_PATH``."""
+    """Salva ou remove o token OAuth de assinatura (do usuário atual no modo multiusuário)."""
+    token_path = _subscription_token_path()
     if token and token.strip():
-        SUBSCRIPTION_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SUBSCRIPTION_TOKEN_PATH.write_text(
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text(
             json.dumps({"oauth_token": token.strip()}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     else:
-        SUBSCRIPTION_TOKEN_PATH.unlink(missing_ok=True)
+        token_path.unlink(missing_ok=True)
 
 
 def sanitize_claude_env() -> None:
     """Remove chaves de API pagas de ``os.environ`` e aplica ``CLAUDE_CODE_OAUTH_TOKEN`` salvo, se houver."""
     for var in ENV_VARS_TO_STRIP:
         os.environ.pop(var, None)
+
+    # Multiusuário: o token NUNCA vai para o ambiente do processo (seria de todos);
+    # cada subprocesso recebe o do seu usuário em ``build_sanitized_subprocess_env``.
+    if claude_credentials_per_user():
+        os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        return
 
     saved_token = load_saved_oauth_token()
     if saved_token:
@@ -70,6 +127,10 @@ def build_sanitized_subprocess_env() -> dict[str, str]:
     env = os.environ.copy()
     for var in ENV_VARS_TO_STRIP:
         env.pop(var, None)
+
+    claude_config_dir = current_claude_config_dir()
+    if claude_config_dir is not None:
+        env["CLAUDE_CONFIG_DIR"] = str(claude_config_dir)
 
     saved_token = load_saved_oauth_token()
     if saved_token:
@@ -164,3 +225,28 @@ def get_cors_origins() -> list[str]:
     raw = os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
     origins = [item.strip() for item in raw.split(",") if item.strip()]
     return origins or ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+
+class PerUserCache:
+    """Cache em memória separado por conta Claude (``current_credentials_key``).
+
+    Mesma interface do dict que substitui (``[]``, ``[]=`` e ``get``): os dados
+    consultados no CLI (plugins, marketplaces e MCPs da org) são de cada conta e
+    não podem vazar de um usuário para outro no modo multiusuário.
+    """
+
+    def __init__(self, defaults: dict[str, Any]) -> None:
+        self._defaults = dict(defaults)
+        self._by_key: dict[str, dict[str, Any]] = {}
+
+    def _current(self) -> dict[str, Any]:
+        return self._by_key.setdefault(current_credentials_key(), dict(self._defaults))
+
+    def __getitem__(self, name: str) -> Any:
+        return self._current()[name]
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        self._current()[name] = value
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self._current().get(name, default)
