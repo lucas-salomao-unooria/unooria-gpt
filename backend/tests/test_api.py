@@ -1118,6 +1118,15 @@ def test_non_destructive_migration_from_legacy_sqlite(isolated_env: Path) -> Non
     assert database.get_default_org_user()["id"] == "owner-default"
     assert database.get_organization_settings()["name"] == "Org Legada"
     assert database.get_use_org_mcps() is True
+    # A org única de antes vira a primeira organização, com os usuários como membros.
+    legacy_org = database.get_organization(database.DEFAULT_ORG_ID)
+    assert legacy_org is not None
+    assert legacy_org["name"] == "Org Legada" and legacy_org["domain"] == "legada.local"
+    membership = database.get_org_membership(database.DEFAULT_ORG_ID, "owner-default")
+    assert membership is not None and membership["role"] == "admin"
+    # Idempotente: rodar de novo não duplica nada.
+    database.init_db()
+    assert len(database.list_user_organizations("owner-default")) == 1
 
 
 def test_conversation_permission_mode_persistence(client: TestClient) -> None:
@@ -2983,7 +2992,7 @@ def test_jwt_protection_and_google_oauth_flow(
 
         monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
 
-        # Primeiro usuário Google recebe role=admin
+        # Login sem convite: entra sem organização (papel é por organização)
         cb_res = anon_client.get(
             f"/api/auth/google/callback?code=auth-code-1&state={state_token}",
             follow_redirects=False,
@@ -3002,9 +3011,13 @@ def test_jwt_protection_and_google_oauth_flow(
         me_body = me_res.json()
         assert me_body["email"] == "maria@empresa.com"
         assert me_body["picture_url"] == "https://lh3.googleusercontent.com/maria.png"
-        assert me_body["role"] == "admin"
+        assert me_body["role"] == "member"
+        maria_org = anon_client.get(
+            "/api/organization", headers={"Authorization": f"Bearer {maria_jwt}"}
+        ).json()
+        assert maria_org["id"] is None and maria_org["organizations"] == []
 
-        # Segundo usuário Google recebe role=member
+        # Segundo usuário Google também entra sem organização
         state_2 = jwt_auth_service.create_oauth_state("/")
         cb_res_2 = anon_client.get(
             f"/api/auth/google/callback?code=auth-code-2&state={state_2}",
@@ -3162,7 +3175,7 @@ def test_postgresql_real_connection_and_sqlite_migration(
             picture_url="https://example.com/dev.png",
             hd="migrada.local",
         )
-        assert g_user["role"] == "admin"
+        assert g_user["role"] == "member"
         assert database.get_org_user_by_google_sub("pg-sub-1") is not None
 
         new_proj = database.create_project(
@@ -3342,6 +3355,27 @@ def test_org_plugins_reconcile_respeita_intervalo(client, monkeypatch, tmp_path)
     assert len([c for c in calls if c[:2] == ["plugin", "update"]]) == 2
 
 
+def test_atualizar_forca_sync_da_org_e_automatico_nao(client, monkeypatch, tmp_path):
+    """Só o Atualizar abre a sessão curta que faz o CLI baixar a versão nova da org."""
+    import asyncio
+
+    registry_service, calls = _org_reconcile_env(monkeypatch, tmp_path, [])
+
+    def is_sync(c):
+        return c[:1] == ["-p"]
+
+    asyncio.run(registry_service.get_org_registry_overview())
+    assert not any(is_sync(c) for c in calls)
+
+    asyncio.run(registry_service.get_org_registry_overview(force_refresh=True))
+    sync_calls = [c for c in calls if is_sync(c)]
+    assert len(sync_calls) == 1
+    assert "--model" in sync_calls[0] and "haiku" in sync_calls[0]
+    # O sync acontece antes de ler o estado dos plugins.
+    first_sync = calls.index(sync_calls[0])
+    assert ["plugin", "list", "--json"] in calls[first_sync:]
+
+
 def test_org_plugin_sobreposto_mostra_versao_ativa(client, monkeypatch, tmp_path):
     """Selo Sobreposto informa qual cópia está na frente e a versão dela."""
     import asyncio
@@ -3434,3 +3468,97 @@ def test_org_members_admin_only_no_impersonation_and_invite_link(client: TestCli
     users = {u["id"]: u for u in client.get("/api/organization").json()["users"]}
     assert users[isa["id"]]["status"] == "active"
     assert users[felipe_id]["status"] == "invited"
+
+
+
+def test_multiple_organizations_invites_visibility_and_org_mcps(client: TestClient) -> None:
+    # Pessoa que entra sem convite fica sem organização e cria a própria.
+    maria = database.upsert_google_user(google_sub="g-maria", email="maria@x.com", name="Maria")
+    as_maria = _auth_as(maria["id"])
+    detail = client.get("/api/organization", headers=as_maria).json()
+    assert detail["id"] is None and detail["organizations"] == []
+    assert (
+        client.post(
+            "/api/organization/users", json={"name": "A", "email": "a@x.com"}, headers=as_maria
+        ).status_code
+        == 400
+    )
+
+    r_new = client.post("/api/organizations", json={"name": "Org da Maria"}, headers=as_maria)
+    assert r_new.status_code == 201
+    maria_org = r_new.json()
+    assert maria_org["name"] == "Org da Maria" and maria_org["role"] == "admin"
+    assert [u["email"] for u in maria_org["users"]] == ["maria@x.com"]
+
+    # Convite por e-mail; o primeiro login com o mesmo e-mail vincula a conta.
+    r_inv = client.post(
+        "/api/organization/users",
+        json={"name": "João", "email": "joao@x.com", "role": "member"},
+        headers=as_maria,
+    )
+    assert r_inv.status_code == 201 and r_inv.json()["status"] == "invited"
+    joao = database.upsert_google_user(google_sub="g-joao", email="joao@x.com", name="João S.")
+    assert joao["id"] == r_inv.json()["id"]
+    as_joao = _auth_as(joao["id"])
+    joao_detail = client.get("/api/organization", headers=as_joao).json()
+    assert joao_detail["id"] == maria_org["id"] and joao_detail["role"] == "member"
+    assert {u["email"]: u["status"] for u in joao_detail["users"]} == {
+        "maria@x.com": "active",
+        "joao@x.com": "active",
+    }
+
+    # Orgs são separadas: membros, projetos "da organização" e MCPs da org.
+    default_users = {u["email"] for u in client.get("/api/organization").json()["users"]}
+    assert "joao@x.com" not in default_users and "maria@x.com" not in default_users
+
+    p_default = client.post(
+        "/api/projects", json={"name": "Do default", "visibility": "organization"}
+    ).json()
+    p_maria = client.post(
+        "/api/projects",
+        json={"name": "Da Maria", "visibility": "organization"},
+        headers=as_maria,
+    ).json()
+    joao_projects = {p["id"] for p in client.get("/api/projects", headers=as_joao).json()}
+    assert p_maria["id"] in joao_projects and p_default["id"] not in joao_projects
+
+    mcp_body = {"name": "mcp-default", "transport": "http", "url": "https://a.example/mcp"}
+    mcp_default = client.post("/api/mcp/custom", json=mcp_body).json()
+    mcp_maria = client.post(
+        "/api/mcp/custom",
+        json={**mcp_body, "name": "mcp-maria"},
+        headers=as_maria,
+    ).json()
+    joao_mcps = {m["name"] for m in client.get("/api/mcp", headers=as_joao).json()["custom_servers"]}
+    assert joao_mcps == {"mcp-maria"}
+    # Membro não gerencia MCP da org; MCP de outra org nem aparece.
+    assert client.delete(f"/api/mcp/custom/{mcp_maria['id']}", headers=as_joao).status_code == 403
+    assert (
+        client.post("/api/mcp/custom", json={**mcp_body, "name": "x"}, headers=as_joao).status_code
+        == 403
+    )
+    assert client.delete(f"/api/mcp/custom/{mcp_default['id']}", headers=as_maria).status_code == 404
+
+    # Participar de duas orgs e trocar a ativa.
+    client.post("/api/organization/users", json={"name": "João", "email": "joao@x.com"})
+    orgs = client.get("/api/organization", headers=as_joao).json()["organizations"]
+    assert len(orgs) == 2
+    r_act = client.post(
+        f"/api/organizations/{database.DEFAULT_ORG_ID}/activate", headers=as_joao
+    )
+    assert r_act.status_code == 200 and r_act.json()["id"] == database.DEFAULT_ORG_ID
+    joao_mcps = {m["name"] for m in client.get("/api/mcp", headers=as_joao).json()["custom_servers"]}
+    assert joao_mcps == {"mcp-default"}
+    # Não ativa org de que não participa.
+    other = client.post("/api/organizations", json={"name": "Outra"}).json()
+    assert client.post(f"/api/organizations/{other['id']}/activate", headers=as_joao).status_code == 404
+
+    # Último admin não sai; membro sai e a conta continua existindo.
+    assert client.post("/api/organization/leave", headers=as_maria).status_code == 400
+    client.post(f"/api/organizations/{maria_org['id']}/activate", headers=as_joao)
+    r_leave = client.post("/api/organization/leave", headers=as_joao)
+    assert r_leave.status_code == 200
+    assert r_leave.json()["id"] == database.DEFAULT_ORG_ID
+    assert database.get_org_user(joao["id"]) is not None
+    maria_emails = {u["email"] for u in client.get("/api/organization", headers=as_maria).json()["users"]}
+    assert maria_emails == {"maria@x.com"}

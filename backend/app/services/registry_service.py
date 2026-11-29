@@ -1750,6 +1750,32 @@ def _is_org_hosted_marketplace(mp_name: str) -> bool:
     return mp_name.startswith("claudeai-")
 
 
+_ORG_SYNC_PROMPT = "Responda apenas: ok"
+_ORG_SYNC_TIMEOUT_SECONDS = 150.0
+
+
+def _run_org_sync_session() -> subprocess.CompletedProcess[bytes]:
+    """Abre uma sessão curta do CLI para ele baixar os plugins e skills da org.
+
+    O CLI só sincroniza ``plugins/synced`` e ``skills/synced`` ao iniciar uma
+    sessão; ``plugin list`` lê o que já está em disco. Roda numa pasta vazia
+    para não carregar as configurações de nenhum projeto.
+    """
+    import tempfile
+
+    cli_path = _resolve_cli_path()
+    if not cli_path:
+        raise FileNotFoundError("Claude CLI não disponível")
+    with tempfile.TemporaryDirectory(prefix="org-sync-") as cwd:
+        return subprocess.run(
+            [cli_path, "-p", _ORG_SYNC_PROMPT, "--model", "haiku", "--max-turns", "1"],
+            capture_output=True,
+            timeout=_ORG_SYNC_TIMEOUT_SECONDS,
+            cwd=cwd,
+            env=config.build_sanitized_subprocess_env(),
+        )
+
+
 async def reconcile_org_plugins(force: bool = False) -> tuple[bool, list[str]]:
     """Mantém os plugins da org que a pessoa instalou em dia com a organização.
 
@@ -1767,6 +1793,20 @@ async def reconcile_org_plugins(force: bool = False) -> tuple[bool, list[str]]:
     if not _resolve_cli_path():
         return False, []
     _ORG_RECONCILE_STATE["last_run"] = now_mono
+
+    # Atualizar pedido pela pessoa: força o sync com o claude.ai antes de ler o
+    # estado, senão uma versão publicada agora só chega na próxima conversa.
+    if force:
+        try:
+            res = await asyncio.to_thread(_run_org_sync_session)
+            if res.returncode != 0:
+                logger.warning(
+                    "Sync da org terminou com código %s: %s",
+                    res.returncode,
+                    res.stderr.decode("utf-8", errors="replace").strip()[:500],
+                )
+        except Exception as exc:
+            logger.warning("Falha ao forçar o sync da org: %s", exc)
 
     meta = await _fetch_org_cli_metadata(force_refresh=True)
     synced_names = _synced_plugin_names()
@@ -1842,8 +1882,7 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
     """Agrega plugins, skills e marketplaces da organização (claude.ai synced e usuário)."""
     use_org_registry = database.get_use_org_registry()
 
-    org_settings = database.get_organization_settings()
-    org_name: str | None = (org_settings.get("name") or "").strip() or None
+    org_name: str | None = database.current_org_name().strip() or None
     if not org_name:
         try:
             from app.services import auth_service
