@@ -249,12 +249,30 @@ class OrgUserCreateRequest(BaseModel):
     role: Literal["admin", "member"] = "member"
 
 
-class OrganizationDetailOut(BaseModel):
+class OrganizationSummaryOut(BaseModel):
+    id: str
     name: str
-    domain: str
-    updated_at: str
+    domain: str = ""
+    role: Literal["admin", "member"] = "member"
+    member_count: int = 0
+    is_active: bool = False
+
+
+class OrganizationDetailOut(BaseModel):
+    # Org ativa de quem pede; ``id`` vazio quando a pessoa não está em nenhuma.
+    id: str | None = None
+    name: str = ""
+    domain: str = ""
+    updated_at: str = ""
+    role: Literal["admin", "member"] | None = None
     current_user: OrgUserOut
     users: list[OrgUserOut] = Field(default_factory=list)
+    organizations: list[OrganizationSummaryOut] = Field(default_factory=list)
+
+
+class OrganizationCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=160)
+    domain: str = Field(default="", max_length=160)
 
 
 class OrganizationUpdateRequest(BaseModel):

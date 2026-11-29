@@ -6,6 +6,8 @@ import {
   CheckCircle2,
   Clock,
   Loader2,
+  LogOut,
+  Plus,
   Save,
   Shield,
   Trash2,
@@ -13,8 +15,11 @@ import {
   X,
 } from "lucide-react";
 import {
+  activateOrganization,
+  createOrganization,
   createOrgUser,
   deleteOrgUser,
+  leaveOrganization,
   updateOrganization,
   updateOrgUserRole,
 } from "@/lib/api";
@@ -69,6 +74,8 @@ interface OrganizationModalProps {
   organization: OrganizationDetailOut | null;
   onClose: () => void;
   onOrganizationChanged: () => Promise<void> | void;
+  /** Trocou a org ativa (criou, alternou ou saiu): recarrega o que depende dela. */
+  onActiveOrgChanged: () => Promise<void> | void;
 }
 
 export function OrganizationModal({
@@ -76,6 +83,7 @@ export function OrganizationModal({
   organization,
   onClose,
   onOrganizationChanged,
+  onActiveOrgChanged,
 }: OrganizationModalProps) {
   const [orgName, setOrgName] = useState(organization?.name || "");
   const [orgDomain, setOrgDomain] = useState(organization?.domain || "");
@@ -88,13 +96,85 @@ export function OrganizationModal({
   const [busy, setBusy] = useState(false);
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
   const [roleUserId, setRoleUserId] = useState<string | null>(null);
+  const [creatingOrg, setCreatingOrg] = useState(false);
+  const [newOrgName, setNewOrgName] = useState("");
+  const [newOrgDomain, setNewOrgDomain] = useState("");
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   if (!open) return null;
 
   const currentUserId = organization?.current_user?.id || null;
-  const isAdmin = organization?.current_user?.role === "admin";
+  const hasOrg = Boolean(organization?.id);
+  const isAdmin = hasOrg && organization?.role === "admin";
+  const organizations = organization?.organizations || [];
+  const showCreateOrg = creatingOrg || (organization !== null && !hasOrg);
+
+  const runOrgAction = async (
+    action: () => Promise<unknown>,
+    success: string,
+    fallbackError: string
+  ) => {
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await action();
+      await onActiveOrgChanged();
+      setSuccessMsg(success);
+      return true;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : fallbackError);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newOrgName.trim()) return;
+    const ok = await runOrgAction(
+      () =>
+        createOrganization({
+          name: newOrgName.trim(),
+          domain: newOrgDomain.trim() || undefined,
+        }),
+      "Organização criada. Agora adicione as pessoas.",
+      "Não foi possível criar a organização."
+    );
+    if (ok) {
+      setCreatingOrg(false);
+      setNewOrgName("");
+      setNewOrgDomain("");
+      setEditingOrg(false);
+    }
+  };
+
+  const handleSwitchOrg = async (orgId: string) => {
+    if (!orgId || orgId === organization?.id) return;
+    setEditingOrg(false);
+    setConfirmLeave(false);
+    await runOrgAction(
+      () => activateOrganization(orgId),
+      "Organização ativa alterada.",
+      "Não foi possível trocar de organização."
+    );
+  };
+
+  const handleLeave = async () => {
+    if (!confirmLeave) {
+      setConfirmLeave(true);
+      return;
+    }
+    setConfirmLeave(false);
+    await runOrgAction(
+      () => leaveOrganization(),
+      "Você saiu da organização.",
+      "Não foi possível sair da organização."
+    );
+  };
 
   const startEditOrg = () => {
     setOrgName(organization?.name || "");
@@ -238,6 +318,108 @@ export function OrganizationModal({
             </div>
           )}
 
+          {/* Organização ativa + criar nova */}
+          {organizations.length > 0 && (
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="active-org"
+                className="text-xs font-medium text-[var(--text-secondary)] shrink-0"
+              >
+                Organização ativa
+              </label>
+              <select
+                id="active-org"
+                value={organization?.id || ""}
+                disabled={busy}
+                onChange={(e) => handleSwitchOrg(e.target.value)}
+                className="flex-1 min-w-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] disabled:opacity-50"
+              >
+                {organizations.map((org) => (
+                  <option key={org.id} value={org.id}>
+                    {org.name} · {org.role === "admin" ? "Admin" : "Membro"} ·{" "}
+                    {org.member_count} membro(s)
+                  </option>
+                ))}
+              </select>
+              {!creatingOrg && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingOrg(true);
+                    setErrorMsg(null);
+                    setSuccessMsg(null);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Nova organização
+                </button>
+              )}
+            </div>
+          )}
+
+          {showCreateOrg && (
+            <form
+              onSubmit={handleCreateOrg}
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3"
+            >
+              <div>
+                <div className="text-sm font-semibold text-[var(--text-primary)]">
+                  {hasOrg ? "Nova organização" : "Você ainda não faz parte de nenhuma organização"}
+                </div>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  {hasOrg
+                    ? "Você será o administrador e poderá adicionar pessoas."
+                    : "Crie a sua e adicione pessoas, ou peça a um administrador que adicione o seu e-mail."}
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  required
+                  value={newOrgName}
+                  onChange={(e) => setNewOrgName(e.target.value)}
+                  placeholder="Nome da organização"
+                  aria-label="Nome da organização"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)]"
+                />
+                <input
+                  type="text"
+                  value={newOrgDomain}
+                  onChange={(e) => setNewOrgDomain(e.target.value)}
+                  placeholder="Domínio (opcional), ex.: empresa.com"
+                  aria-label="Domínio da organização"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/60 focus:outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                {hasOrg && (
+                  <button
+                    type="button"
+                    onClick={() => setCreatingOrg(false)}
+                    className="rounded-full border border-[var(--border-subtle)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    Cancelar
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={busy || !newOrgName.trim()}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[var(--brand-navy)] px-4 py-1.5 text-xs font-medium disabled:opacity-50"
+                >
+                  {busy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  Criar organização
+                </button>
+              </div>
+            </form>
+          )}
+
+          {hasOrg && (
+          <>
           {/* Dados da Organização */}
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
             {editingOrg ? (
@@ -293,10 +475,26 @@ export function OrganizationModal({
                     {organization?.name || "Organização Padrão"}
                   </div>
                   <div className="text-xs text-[var(--text-secondary)]">
-                    Domínio: {organization?.domain || "local"} •{" "}
-                    {organization?.users.length || 0} membro(s)
+                    {organization?.domain ? `Domínio: ${organization.domain} • ` : ""}
+                    {organization?.users.length || 0} membro(s) • Seu papel:{" "}
+                    {isAdmin ? "Admin" : "Membro"}
                   </div>
                 </div>
+                <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleLeave}
+                  onBlur={() => setConfirmLeave(false)}
+                  disabled={busy}
+                  className={`inline-flex items-center gap-1 rounded-full border px-3.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                    confirmLeave
+                      ? "border-[var(--danger)] bg-[var(--danger-soft)] text-[var(--danger)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  }`}
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  {confirmLeave ? "Confirmar saída" : "Sair"}
+                </button>
                 {isAdmin && (
                 <button
                   type="button"
@@ -306,6 +504,7 @@ export function OrganizationModal({
                   Editar
                 </button>
                 )}
+                </div>
               </div>
             )}
           </div>
@@ -479,6 +678,8 @@ export function OrganizationModal({
               )}
             </div>
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>

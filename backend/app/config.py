@@ -41,6 +41,12 @@ ENV_VARS_TO_STRIP = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
 # acompanha a requisição inteira, inclusive tasks criadas nela e ``to_thread``.
 CLAUDE_USERS_DIR = DATA_DIR / "claude-users"
 CURRENT_USER_ID: ContextVar[str | None] = ContextVar("current_user_id", default=None)
+# Organização ativa de quem fez a requisição (``None`` se não está em nenhuma).
+# Gravada junto com ``CURRENT_USER_ID``; limita o que é "da organização"
+# (MCPs de escopo organização, projetos visíveis para a organização).
+CURRENT_ORG_ID: ContextVar[str | None] = ContextVar("current_org_id", default=None)
+# Papel de quem fez a requisição na org ativa ("admin" | "member" | None).
+CURRENT_ORG_ROLE: ContextVar[str | None] = ContextVar("current_org_role", default=None)
 
 
 def claude_credentials_per_user() -> bool:

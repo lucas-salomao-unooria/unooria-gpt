@@ -656,7 +656,7 @@ async def get_design_overview(
     except Exception:
         org_name = None
     if not org_name:
-        org_name = database.get_organization_settings().get("name")
+        org_name = database.current_org_name() or None
 
     design_systems = [DesignSystemOut(**row) for row in database.list_design_systems()]
     sessions = [DesignSessionSummaryOut(**row) for row in database.list_design_sessions()]

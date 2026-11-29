@@ -20,6 +20,10 @@ from app import config
 _UNSET: Any = object()
 
 DEFAULT_ORG_USER_ID = "owner-default"
+# Org criada na migração para o modelo de várias organizações: recebe a org
+# única de antes (nome/domínio de ``organization_settings``), seus membros,
+# projetos visíveis para a organização e MCPs de escopo organização.
+DEFAULT_ORG_ID = "org-default"
 
 _AVATAR_PALETTE = [
     "#1B6EF3",
@@ -291,6 +295,29 @@ _DDL_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_project_shares_user ON project_shares(user_id)",
     """
+    CREATE TABLE IF NOT EXISTS organizations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        domain TEXT NOT NULL DEFAULT '',
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS organization_members (
+        org_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        invited_by TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (org_id, user_id),
+        FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES org_users(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_organization_members_user ON organization_members(user_id)",
+    """
     CREATE TABLE IF NOT EXISTS conversations (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -440,6 +467,8 @@ _LEGACY_MIGRATION_TABLES: tuple[str, ...] = (
     "mcp_org_preferences",
     "design_systems",
     "design_sessions",
+    "organizations",
+    "organization_members",
 )
 
 
@@ -523,6 +552,13 @@ def init_db() -> None:
             )
         if "last_login_at" not in user_cols:
             conn.execute("ALTER TABLE org_users ADD COLUMN last_login_at TEXT")
+        if "active_org_id" not in user_cols:
+            conn.execute("ALTER TABLE org_users ADD COLUMN active_org_id TEXT")
+
+        if "org_id" not in _table_columns(conn, "projects"):
+            conn.execute("ALTER TABLE projects ADD COLUMN org_id TEXT")
+        if "org_id" not in _table_columns(conn, "mcp_servers"):
+            conn.execute("ALTER TABLE mcp_servers ADD COLUMN org_id TEXT")
 
         conv_cols = _table_columns(conn, "conversations")
         if "project_id" not in conv_cols:
@@ -581,6 +617,56 @@ def init_db() -> None:
                     now,
                 ),
             )
+
+        _migrate_to_multi_org(conn, now)
+
+
+def _migrate_to_multi_org(conn: _SqlConnectionAdapter, now: str) -> None:
+    """Leva a org única de antes para o modelo de várias organizações (idempotente).
+
+    Roda só enquanto não existe nenhuma organização: cria ``DEFAULT_ORG_ID`` com o
+    nome/domínio de ``organization_settings``, torna membros todos os usuários
+    (com o papel que já tinham) e liga a ela os projetos e MCPs da organização.
+    """
+    if conn.execute("SELECT 1 FROM organizations LIMIT 1").fetchone():
+        return
+    settings = conn.execute(
+        "SELECT name, domain FROM organization_settings WHERE id = 1"
+    ).fetchone()
+    name = (settings["name"] if settings else "") or "Minha Organização"
+    domain = (settings["domain"] if settings else "") or ""
+    conn.execute(
+        """
+        INSERT INTO organizations (id, name, domain, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, NULL, ?, ?)
+        ON CONFLICT DO NOTHING
+        """,
+        (DEFAULT_ORG_ID, name, domain, now, now),
+    )
+    users = conn.execute("SELECT id, role FROM org_users").fetchall()
+    conn.executemany(
+        """
+        INSERT INTO organization_members (org_id, user_id, role, invited_by, created_at)
+        VALUES (?, ?, ?, NULL, ?)
+        ON CONFLICT DO NOTHING
+        """,
+        [
+            (DEFAULT_ORG_ID, u["id"], "admin" if u["role"] == "admin" else "member", now)
+            for u in users
+        ],
+    )
+    conn.execute(
+        "UPDATE org_users SET active_org_id = ? WHERE active_org_id IS NULL",
+        (DEFAULT_ORG_ID,),
+    )
+    conn.execute(
+        "UPDATE projects SET org_id = ? WHERE org_id IS NULL AND visibility = 'organization'",
+        (DEFAULT_ORG_ID,),
+    )
+    conn.execute(
+        "UPDATE mcp_servers SET org_id = ? WHERE org_id IS NULL AND scope = 'organization'",
+        (DEFAULT_ORG_ID,),
+    )
 
 
 def _row_to_conversation(row: Any) -> dict[str, Any]:
@@ -658,6 +744,7 @@ def _row_to_mcp_server(row: Any) -> dict[str, Any]:
         "env": json.loads(row["env_json"] or "{}"),
         "scope": row["scope"] or "organization",
         "project_id": row["project_id"],
+        "org_id": row["org_id"] if "org_id" in set(row.keys()) else None,
         "enabled": bool(row["enabled"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -675,6 +762,7 @@ def _row_to_org_user(row: Any) -> dict[str, Any]:
         "picture_url": (row["picture_url"] or "") if "picture_url" in keys else "",
         "google_sub": row["google_sub"] if "google_sub" in keys else None,
         "last_login_at": row["last_login_at"] if "last_login_at" in keys else None,
+        "active_org_id": row["active_org_id"] if "active_org_id" in keys else None,
         "is_default": bool(row["is_default"]),
         "created_at": row["created_at"],
     }
@@ -688,6 +776,7 @@ def _row_to_project(row: Any) -> dict[str, Any]:
         "color": row["color"],
         "instructions": row["instructions"],
         "owner_id": row["owner_id"],
+        "org_id": row["org_id"] if "org_id" in set(row.keys()) else None,
         "visibility": row["visibility"],
         "org_default_role": row["org_default_role"],
         "share_token": row["share_token"],
@@ -1157,10 +1246,10 @@ def upsert_google_user(
             )
             user_id = existing["id"]
         else:
-            has_google_user = conn.execute(
-                "SELECT 1 FROM org_users WHERE google_sub IS NOT NULL LIMIT 1"
-            ).fetchone()
-            role = "admin" if not has_google_user else "member"
+            # Papel global não manda em nada: quem administra é definido por
+            # organização (``organization_members``). Sem convite, a pessoa entra
+            # sem organização e pode criar a própria.
+            role = "member"
             user_id = uuid.uuid4().hex
             avatar_color = _AVATAR_PALETTE[sum(ord(ch) for ch in clean_email) % len(_AVATAR_PALETTE)]
             conn.execute(
@@ -1183,16 +1272,6 @@ def upsert_google_user(
                     now,
                 ),
             )
-
-        if clean_hd:
-            settings_row = conn.execute(
-                "SELECT domain FROM organization_settings WHERE id = 1"
-            ).fetchone()
-            if settings_row and not (settings_row["domain"] or "").strip():
-                conn.execute(
-                    "UPDATE organization_settings SET domain = ?, updated_at = ? WHERE id = 1",
-                    (clean_hd, now),
-                )
 
         row = conn.execute("SELECT * FROM org_users WHERE id = ?", (user_id,)).fetchone()
         assert row is not None
@@ -1266,6 +1345,201 @@ def delete_org_user(user_id: str) -> bool:
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM org_users WHERE id = ?", (user_id,))
         return cur.rowcount > 0
+
+
+# --- Organizações (várias por instalação) e seus membros ---
+
+
+def _row_to_organization(row: Any) -> dict[str, Any]:
+    keys = set(row.keys())
+    out = {
+        "id": row["id"],
+        "name": row["name"],
+        "domain": row["domain"] or "",
+        "created_by": row["created_by"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    if "role" in keys:
+        out["role"] = row["role"]
+    if "member_count" in keys:
+        out["member_count"] = int(row["member_count"] or 0)
+    return out
+
+
+def get_organization(org_id: str) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM organizations WHERE id = ?", (org_id,)).fetchone()
+        return _row_to_organization(row) if row else None
+
+
+def list_user_organizations(user_id: str) -> list[dict[str, Any]]:
+    """Organizações de que o usuário é membro, com o papel dele e o total de membros."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT o.*, m.role AS role,
+                   (SELECT COUNT(*) FROM organization_members mm WHERE mm.org_id = o.id) AS member_count
+              FROM organizations o
+              JOIN organization_members m ON m.org_id = o.id
+             WHERE m.user_id = ?
+             ORDER BY m.created_at ASC, o.name ASC
+            """,
+            (user_id,),
+        ).fetchall()
+        return [_row_to_organization(r) for r in rows]
+
+
+def create_organization(*, org_id: str, name: str, domain: str, created_by: str) -> dict[str, Any]:
+    """Cria a organização com o criador como admin e a torna a org ativa dele."""
+    now = utc_now_iso()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO organizations (id, name, domain, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (org_id, name, domain, created_by, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO organization_members (org_id, user_id, role, invited_by, created_at)
+            VALUES (?, ?, 'admin', NULL, ?)
+            """,
+            (org_id, created_by, now),
+        )
+        conn.execute("UPDATE org_users SET active_org_id = ? WHERE id = ?", (org_id, created_by))
+        row = conn.execute("SELECT * FROM organizations WHERE id = ?", (org_id,)).fetchone()
+        assert row is not None
+        return _row_to_organization(row)
+
+
+def update_organization(
+    org_id: str, *, name: str | None = None, domain: str | None = None
+) -> dict[str, Any] | None:
+    current = get_organization(org_id)
+    if not current:
+        return None
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE organizations SET name = ?, domain = ?, updated_at = ? WHERE id = ?",
+            (
+                name if name is not None else current["name"],
+                domain if domain is not None else current["domain"],
+                utc_now_iso(),
+                org_id,
+            ),
+        )
+    return get_organization(org_id)
+
+
+def get_org_membership(org_id: str, user_id: str) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM organization_members WHERE org_id = ? AND user_id = ?",
+            (org_id, user_id),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "org_id": row["org_id"],
+            "user_id": row["user_id"],
+            "role": row["role"],
+            "invited_by": row["invited_by"],
+            "created_at": row["created_at"],
+        }
+
+
+def add_org_member(org_id: str, user_id: str, *, role: str, invited_by: str | None) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO organization_members (org_id, user_id, role, invited_by, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT DO NOTHING
+            """,
+            (org_id, user_id, role, invited_by, utc_now_iso()),
+        )
+
+
+def update_org_member_role(org_id: str, user_id: str, role: str) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE organization_members SET role = ? WHERE org_id = ? AND user_id = ?",
+            (role, org_id, user_id),
+        )
+
+
+def remove_org_member(org_id: str, user_id: str) -> bool:
+    """Tira o usuário da organização (a conta dele continua existindo)."""
+    with get_connection() as conn:
+        cur = conn.execute(
+            "DELETE FROM organization_members WHERE org_id = ? AND user_id = ?",
+            (org_id, user_id),
+        )
+        conn.execute(
+            "UPDATE org_users SET active_org_id = NULL WHERE id = ? AND active_org_id = ?",
+            (user_id, org_id),
+        )
+        return cur.rowcount > 0
+
+
+def list_org_members(org_id: str) -> list[dict[str, Any]]:
+    """Membros da organização; ``role`` é o papel na organização."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT u.*, m.role AS member_role
+              FROM organization_members m
+              JOIN org_users u ON u.id = m.user_id
+             WHERE m.org_id = ?
+             ORDER BY m.created_at ASC, u.name ASC
+            """,
+            (org_id,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            user = _row_to_org_user(r)
+            user["role"] = r["member_role"]
+            out.append(user)
+        return out
+
+
+def set_active_org(user_id: str, org_id: str | None) -> None:
+    with get_connection() as conn:
+        conn.execute("UPDATE org_users SET active_org_id = ? WHERE id = ?", (org_id, user_id))
+
+
+def resolve_active_org(user: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Org ativa do usuário e o papel dele nela.
+
+    Usa a org escolhida (``active_org_id``) se ele ainda for membro; senão, a
+    primeira de que participa. ``(None, None)`` quando não está em nenhuma.
+    """
+    user_id = user["id"]
+    preferred = user.get("active_org_id")
+    if preferred:
+        membership = get_org_membership(preferred, user_id)
+        if membership:
+            return preferred, membership["role"]
+    orgs = list_user_organizations(user_id)
+    if not orgs:
+        return None, None
+    first = orgs[0]
+    set_active_org(user_id, first["id"])
+    return first["id"], first.get("role")
+
+
+def current_org_name() -> str:
+    """Nome da organização ativa da requisição (``config.CURRENT_ORG_ID``), ou vazio."""
+    org_id = config.CURRENT_ORG_ID.get()
+    org = get_organization(org_id) if org_id else None
+    return (org or {}).get("name", "") or ""
+
+
+def set_project_org(project_id: str, org_id: str | None) -> None:
+    with get_connection() as conn:
+        conn.execute("UPDATE projects SET org_id = ? WHERE id = ?", (org_id, project_id))
 
 
 # --- Projetos e Compartilhamentos ---
@@ -1829,27 +2103,36 @@ def set_org_mcp_preference(server_name: str, enabled: bool) -> dict[str, Any]:
 def list_custom_mcp_servers(
     project_id: str | None = None,
     only_enabled: bool = False,
+    org_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Lista servidores MCP customizados conforme o escopo do projeto e filtro de ativação."""
+    """Lista MCPs customizados: os da organização ``org_id`` e, com ``project_id``, os do projeto."""
     with get_connection() as conn:
-        clauses: list[str] = []
+        scopes: list[str] = []
         params: list[Any] = []
+        if org_id:
+            scopes.append("(scope = 'organization' AND org_id = ?)")
+            params.append(org_id)
         if project_id is not None:
-            clauses.append("(scope = 'organization' OR (scope = 'project' AND project_id = ?))")
+            scopes.append("(scope = 'project' AND project_id = ?)")
             params.append(project_id)
-            if only_enabled:
-                clauses.append("enabled = 1")
-        else:
-            if only_enabled:
-                clauses.append("scope = 'organization'")
-                clauses.append("enabled = 1")
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        if not scopes:
+            return []
+        where_sql = f"WHERE ({' OR '.join(scopes)})"
+        if only_enabled:
+            where_sql += " AND enabled = 1"
         rows = conn.execute(
             f"SELECT * FROM mcp_servers {where_sql} ORDER BY scope ASC, name ASC, created_at ASC",
             tuple(params),
         ).fetchall()
         return [_row_to_mcp_server(r) for r in rows]
+
+
+def set_mcp_server_org(server_id: str, org_id: str | None) -> dict[str, Any] | None:
+    """Liga o MCP à organização (escopo organização) ou desliga (escopo projeto)."""
+    with get_connection() as conn:
+        conn.execute("UPDATE mcp_servers SET org_id = ? WHERE id = ?", (org_id, server_id))
+        row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (server_id,)).fetchone()
+        return _row_to_mcp_server(row) if row else None
 
 
 def get_custom_mcp_server(server_id: str) -> dict[str, Any] | None:

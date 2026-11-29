@@ -244,8 +244,8 @@ export function ShareProjectModal({
                 Compartilhar “{project.name}”
               </h2>
               <p className="text-xs text-[var(--text-secondary)] truncate">
-                {organization
-                  ? `Organização: ${organization.name} (${organization.domain})`
+                {organization?.id
+                  ? `Organização: ${organization.name}${organization.domain ? ` (${organization.domain})` : ""}`
                   : "Gerencie membros e acesso ao projeto"}
               </p>
             </div>

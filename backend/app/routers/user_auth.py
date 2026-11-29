@@ -167,8 +167,10 @@ async def google_oauth_callback(
 async def get_me(
     current_user: dict[str, Any] = Depends(jwt_auth_service.require_authenticated_user),
 ) -> OrgUserOut:
-    """Retorna os dados do usuário autenticado via JWT."""
-    return project_service._to_org_user_out(current_user)
+    """Retorna os dados do usuário autenticado; ``role`` é o papel na org ativa."""
+    return project_service._to_org_user_out(
+        {**current_user, "role": current_user.get("org_role") or "member"}
+    )
 
 
 @router.post("/user/logout")

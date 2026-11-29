@@ -1057,6 +1057,24 @@ export default function HomePage() {
     getTimeGreeting,
     () => "Olá"
   );
+  // Org ativa mudou (criou, alternou ou saiu): projetos e MCPs "da organização"
+  // dependem dela, então recarrega tudo que pode ter mudado.
+  const handleActiveOrgChanged = async () => {
+    await Promise.all([
+      refreshOrganization(),
+      refreshProjects(),
+      refreshConversations(),
+      refreshDocuments(),
+      refreshAllArtifacts(),
+      refreshMcp(false),
+      refreshOrgRegistry(false),
+      refreshDesignOverview(),
+    ]);
+    if (selectedProjectId) {
+      await loadProjectDetail(selectedProjectId);
+    }
+  };
+
   const userDisplayName = useMemo(
     () => getFriendlyUserName(organization, authStatus),
     [organization, authStatus]
@@ -1581,6 +1599,7 @@ export default function HomePage() {
         organization={organization}
         onClose={() => setOrgModalOpen(false)}
         onOrganizationChanged={refreshOrganization}
+        onActiveOrgChanged={handleActiveOrgChanged}
       />
     </div>
   );

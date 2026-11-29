@@ -298,7 +298,9 @@ async def get_overview(
     """Retorna visão consolidada dos MCPs da organização e dos MCPs customizados."""
     use_org_mcps = database.get_use_org_mcps()
     org_servers, cached_at = await list_org_mcp_servers(force_refresh=force_refresh)
-    custom_rows = database.list_custom_mcp_servers(project_id=project_id, only_enabled=False)
+    custom_rows = database.list_custom_mcp_servers(
+        project_id=project_id, only_enabled=False, org_id=config.CURRENT_ORG_ID.get()
+    )
     return McpOverviewOut(
         use_org_mcps=use_org_mcps,
         org_servers=org_servers,
@@ -326,6 +328,57 @@ def toggle_org_mcp(name: str, enabled: bool) -> dict[str, Any]:
     return {"name": res["server_name"], "enabled": res["enabled"]}
 
 
+def _require_scope_write(scope: str, project_id: str | None) -> None:
+    """MCP da organização: só admin da org ativa. MCP de projeto: dono ou editor."""
+    if scope == "organization":
+        if not config.CURRENT_ORG_ID.get():
+            raise HTTPException(
+                status_code=400,
+                detail="Você não está em nenhuma organização. Use um MCP de projeto ou crie uma organização.",
+            )
+        if config.CURRENT_ORG_ROLE.get() != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="Apenas administradores da organização gerenciam os MCPs dela.",
+            )
+        return
+    if project_id:
+        from app.services import project_service
+
+        project_service.require_project_access(
+            project_id,
+            config.CURRENT_USER_ID.get() or "",
+            allowed_roles=("owner", "editor"),
+        )
+
+
+def _visible_custom_mcp(server_id: str) -> dict[str, Any]:
+    """MCP customizado que quem pede pode ver (da sua org ativa ou de projeto acessível)."""
+    srv = database.get_custom_mcp_server(server_id)
+    if srv:
+        if srv["scope"] == "organization":
+            if srv.get("org_id") and srv["org_id"] == config.CURRENT_ORG_ID.get():
+                return srv
+        elif srv.get("project_id"):
+            from app.services import project_service
+
+            project = database.get_project(srv["project_id"])
+            if project and project_service.resolve_project_role(
+                project, config.CURRENT_USER_ID.get() or ""
+            ):
+                return srv
+    raise HTTPException(status_code=404, detail="Servidor MCP customizado não encontrado.")
+
+
+def _bind_org(row: dict[str, Any]) -> dict[str, Any]:
+    org_id = config.CURRENT_ORG_ID.get() if row["scope"] == "organization" else None
+    if row.get("org_id") == org_id:
+        return row
+    updated = database.set_mcp_server_org(row["id"], org_id)
+    assert updated is not None
+    return updated
+
+
 def create_custom_mcp(payload: CustomMcpCreateRequest) -> CustomMcpServerOut:
     """Cria um novo servidor MCP customizado."""
     clean_name, clean_url, clean_cmd, effective_project_id = _validate_custom_mcp_fields(
@@ -336,6 +389,7 @@ def create_custom_mcp(payload: CustomMcpCreateRequest) -> CustomMcpServerOut:
         scope=payload.scope,
         project_id=payload.project_id,
     )
+    _require_scope_write(payload.scope, effective_project_id)
     if database.get_custom_mcp_server_by_name(clean_name):
         raise HTTPException(
             status_code=400,
@@ -356,14 +410,13 @@ def create_custom_mcp(payload: CustomMcpCreateRequest) -> CustomMcpServerOut:
         project_id=effective_project_id,
         enabled=payload.enabled,
     )
-    return CustomMcpServerOut(**row)
+    return CustomMcpServerOut(**_bind_org(row))
 
 
 def update_custom_mcp(server_id: str, payload: CustomMcpUpdateRequest) -> CustomMcpServerOut:
     """Atualiza um servidor MCP customizado existente."""
-    existing = database.get_custom_mcp_server(server_id)
-    if not existing:
-        raise HTTPException(status_code=404, detail="Servidor MCP customizado não encontrado.")
+    existing = _visible_custom_mcp(server_id)
+    _require_scope_write(existing["scope"], existing.get("project_id"))
 
     target_name = payload.name if payload.name is not None else existing["name"]
     target_transport = payload.transport if payload.transport is not None else existing["transport"]
@@ -382,6 +435,7 @@ def update_custom_mcp(server_id: str, payload: CustomMcpUpdateRequest) -> Custom
         scope=target_scope,
         project_id=target_project_id,
     )
+    _require_scope_write(target_scope, effective_project_id)
 
     other = database.get_custom_mcp_server_by_name(clean_name)
     if other and other["id"] != server_id:
@@ -409,11 +463,13 @@ def update_custom_mcp(server_id: str, payload: CustomMcpUpdateRequest) -> Custom
         enabled=payload.enabled if payload.enabled is not None else existing["enabled"],
     )
     assert updated is not None
-    return CustomMcpServerOut(**updated)
+    return CustomMcpServerOut(**_bind_org(updated))
 
 
 def toggle_custom_mcp(server_id: str, enabled: bool) -> CustomMcpServerOut:
     """Ativa ou desativa um servidor MCP customizado."""
+    existing = _visible_custom_mcp(server_id)
+    _require_scope_write(existing["scope"], existing.get("project_id"))
     updated = database.update_custom_mcp_server(server_id, enabled=enabled)
     if not updated:
         raise HTTPException(status_code=404, detail="Servidor MCP customizado não encontrado.")
@@ -422,6 +478,8 @@ def toggle_custom_mcp(server_id: str, enabled: bool) -> CustomMcpServerOut:
 
 def delete_custom_mcp(server_id: str) -> bool:
     """Exclui um servidor MCP customizado."""
+    existing = _visible_custom_mcp(server_id)
+    _require_scope_write(existing["scope"], existing.get("project_id"))
     deleted = database.delete_custom_mcp_server(server_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Servidor MCP customizado não encontrado.")
@@ -445,6 +503,7 @@ def import_custom_mcps_from_json(
                 status_code=400,
                 detail=f"Projeto '{project_id}' não encontrado.",
             )
+    _require_scope_write(scope, project_id.strip() if scope == "project" and project_id else None)
 
     try:
         parsed = json.loads(json_text)
@@ -505,6 +564,15 @@ def import_custom_mcps_from_json(
         else:
             enabled = bool(cfg.get("enabled", True))
 
+        same_name = database.get_custom_mcp_server_by_name(clean_name)
+        if same_name:
+            try:
+                _visible_custom_mcp(same_name["id"])
+            except HTTPException:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"O nome '{clean_name}' já é usado por outro servidor MCP.",
+                ) from None
         row = database.upsert_custom_mcp_server(
             server_id=uuid.uuid4().hex,
             name=clean_name,
@@ -519,16 +587,14 @@ def import_custom_mcps_from_json(
             project_id=effective_project_id,
             enabled=enabled,
         )
-        imported.append(CustomMcpServerOut(**row))
+        imported.append(CustomMcpServerOut(**_bind_org(row)))
 
     return imported
 
 
 async def test_custom_mcp(server_id: str) -> McpActionResponse:
     """Testa a acessibilidade de um servidor MCP customizado (stdio ou http/sse)."""
-    srv = database.get_custom_mcp_server(server_id)
-    if not srv:
-        raise HTTPException(status_code=404, detail="Servidor MCP customizado não encontrado.")
+    srv = _visible_custom_mcp(server_id)
 
     transport = srv["transport"]
     if transport == "stdio":
@@ -571,7 +637,9 @@ async def test_custom_mcp(server_id: str) -> McpActionResponse:
 
 def build_sdk_mcp_servers(project_id: str | None = None) -> dict[str, Any]:
     """Monta o dicionário ``mcp_servers`` esperado pelo ``ClaudeAgentOptions``."""
-    servers = database.list_custom_mcp_servers(project_id=project_id, only_enabled=True)
+    servers = database.list_custom_mcp_servers(
+        project_id=project_id, only_enabled=True, org_id=config.CURRENT_ORG_ID.get()
+    )
     result: dict[str, Any] = {}
     for srv in servers:
         if srv["transport"] == "stdio":

@@ -13,9 +13,6 @@ from app import config, database
 from app.schemas import (
     ConversationOut,
     DocumentMetadata,
-    OrganizationDetailOut,
-    OrganizationUpdateRequest,
-    OrgUserCreateRequest,
     OrgUserOut,
     ProjectCreateRequest,
     ProjectDetailOut,
@@ -64,18 +61,6 @@ async def get_current_user(
     return auth_user
 
 
-async def require_org_admin(
-    current_user: dict[str, Any] = Depends(get_current_user),
-) -> dict[str, Any]:
-    """Exige que o usuário autenticado seja admin da organização."""
-    if current_user.get("role") != "admin":
-        raise HTTPException(
-            status_code=403,
-            detail="Apenas administradores da organização podem fazer isso.",
-        )
-    return current_user
-
-
 def _claude_connected(user_id: str) -> bool | None:
     """Indica se o membro já conectou a conta Claude (só no modo multiusuário)."""
     if not config.claude_credentials_per_user():
@@ -97,110 +82,14 @@ def _to_org_user_out(user: dict[str, Any]) -> OrgUserOut:
         picture_url=user.get("picture_url") or "",
         is_default=bool(user.get("is_default")),
         created_at=user["created_at"],
-        status="active" if (user.get("google_sub") or user.get("last_login_at")) else "invited",
+        status=(
+            "active"
+            if (user.get("google_sub") or user.get("last_login_at") or user.get("is_default"))
+            else "invited"
+        ),
         last_login_at=user.get("last_login_at"),
         claude_connected=_claude_connected(user["id"]),
     )
-
-
-def _visible_org_users() -> list[dict[str, Any]]:
-    """Membros listados na organização.
-
-    Com login obrigatório, o usuário-semente "Você (Administrador)" não é uma
-    pessoa (ninguém entra com ele), então fica fora da lista.
-    """
-    users = database.list_org_users()
-    if config.is_auth_required():
-        users = [u for u in users if not u.get("is_default")]
-    return users
-
-
-def _count_admins(exclude_id: str | None = None) -> int:
-    return sum(
-        1 for u in _visible_org_users() if u.get("role") == "admin" and u["id"] != exclude_id
-    )
-
-
-def get_organization_detail(current_user: dict[str, Any]) -> OrganizationDetailOut:
-    """Retorna os dados da organização, usuário atual e lista de membros."""
-    settings = database.get_organization_settings()
-    users = [_to_org_user_out(u) for u in _visible_org_users()]
-    return OrganizationDetailOut(
-        name=settings["name"],
-        domain=settings["domain"],
-        updated_at=settings["updated_at"],
-        current_user=_to_org_user_out(current_user),
-        users=users,
-    )
-
-
-def update_organization(
-    payload: OrganizationUpdateRequest,
-    current_user: dict[str, Any],
-) -> OrganizationDetailOut:
-    """Atualiza nome e/ou domínio da organização."""
-    name = payload.name.strip() if payload.name is not None else None
-    if name is not None and not name:
-        raise HTTPException(status_code=400, detail="O nome da organização não pode ficar vazio.")
-    domain = payload.domain.strip() if payload.domain is not None else None
-    database.update_organization_settings(name=name, domain=domain)
-    return get_organization_detail(current_user)
-
-
-def create_org_user(payload: OrgUserCreateRequest) -> OrgUserOut:
-    """Adiciona um novo membro à organização."""
-    email = payload.email.strip().lower()
-    if database.get_org_user_by_email(email):
-        raise HTTPException(
-            status_code=409,
-            detail=f"Já existe um membro cadastrado com o e-mail '{email}'.",
-        )
-    user = database.create_org_user(
-        user_id=uuid.uuid4().hex,
-        name=payload.name.strip(),
-        email=email,
-        role=payload.role,
-        avatar_color=_pick_avatar_color(email),
-        is_default=False,
-    )
-    return _to_org_user_out(user)
-
-
-def delete_org_user(user_id: str, current_user: dict[str, Any]) -> bool:
-    """Remove um membro da organização, protegendo o usuário padrão e o último admin."""
-    user = database.get_org_user(user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="Membro não encontrado.")
-    if user.get("is_default"):
-        raise HTTPException(
-            status_code=400,
-            detail="Não é possível remover o usuário administrador padrão da organização.",
-        )
-    if user_id == current_user.get("id"):
-        raise HTTPException(status_code=400, detail="Você não pode remover a si mesmo.")
-    if user.get("role") == "admin" and _count_admins(exclude_id=user_id) == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="A organização precisa de pelo menos um administrador.",
-        )
-    return database.delete_org_user(user_id)
-
-
-def update_org_user_role(user_id: str, role: str) -> OrgUserOut:
-    """Altera o papel (admin/membro) de um membro, sem deixar a org sem admin."""
-    user = database.get_org_user(user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="Membro não encontrado.")
-    if user.get("is_default"):
-        raise HTTPException(status_code=400, detail="O usuário padrão não pode ser alterado.")
-    if user.get("role") == "admin" and role != "admin" and _count_admins(exclude_id=user_id) == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="A organização precisa de pelo menos um administrador.",
-        )
-    updated = database.update_org_user_role(user_id, role)
-    assert updated is not None
-    return _to_org_user_out(updated)
 
 
 def resolve_project_role(project: dict[str, Any], user_id: str) -> ProjectRole | None:
@@ -212,8 +101,10 @@ def resolve_project_role(project: dict[str, Any], user_id: str) -> ProjectRole |
     if share:
         return "editor" if share["role"] == "editor" else "viewer"
 
-    if project.get("visibility") == "organization":
-        return "editor" if project.get("org_default_role") == "editor" else "viewer"
+    if project.get("visibility") == "organization" and project.get("org_id"):
+        # Visível para a organização: só para quem é membro da org do projeto.
+        if database.get_org_membership(project["org_id"], user_id):
+            return "editor" if project.get("org_default_role") == "editor" else "viewer"
 
     return None
 
@@ -328,6 +219,8 @@ def create_project(
     current_user: dict[str, Any],
 ) -> ProjectSummaryOut:
     """Cria um novo projeto pertencente ao usuário atual."""
+    if payload.visibility == "organization":
+        _require_active_org(current_user)
     project = database.create_project(
         project_id=uuid.uuid4().hex,
         name=payload.name.strip(),
@@ -339,7 +232,27 @@ def create_project(
         org_default_role=payload.org_default_role,
         share_token=secrets.token_urlsafe(16),
     )
+    project = _attach_project_org(project, current_user)
     return _build_project_summary(project, "owner")
+
+
+def _require_active_org(current_user: dict[str, Any]) -> str:
+    org_id = current_user.get("active_org_id")
+    if not org_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Você não está em nenhuma organização. Crie ou entre em uma para compartilhar com ela.",
+        )
+    return str(org_id)
+
+
+def _attach_project_org(project: dict[str, Any], current_user: dict[str, Any]) -> dict[str, Any]:
+    """Liga o projeto visível para a organização à org ativa de quem o publica."""
+    if project.get("visibility") != "organization" or project.get("org_id"):
+        return project
+    org_id = _require_active_org(current_user)
+    database.set_project_org(project["id"], org_id)
+    return {**project, "org_id": org_id}
 
 
 def get_project_detail(project_id: str, current_user: dict[str, Any]) -> ProjectDetailOut:
@@ -368,11 +281,13 @@ def update_project(
     current_user: dict[str, Any],
 ) -> ProjectSummaryOut:
     """Atualiza dados e instruções de um projeto (requer ``owner`` ou ``editor``)."""
-    _, role = require_project_access(
+    project, role = require_project_access(
         project_id,
         current_user["id"],
         allowed_roles=("owner", "editor"),
     )
+    if payload.visibility == "organization" and not project.get("org_id"):
+        _require_active_org(current_user)
     updated = database.update_project(
         project_id,
         name=payload.name.strip() if payload.name is not None else None,
@@ -383,6 +298,7 @@ def update_project(
         org_default_role=payload.org_default_role,
     )
     assert updated is not None
+    updated = _attach_project_org(updated, current_user)
     return _build_project_summary(updated, role)
 
 

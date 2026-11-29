@@ -111,7 +111,7 @@ async def require_authenticated_user(
         if not config.is_auth_required():
             default_user = database.get_default_org_user()
             config.CURRENT_USER_ID.set(str(default_user.get("id") or "") or None)
-            return default_user
+            return _with_active_org(default_user)
         raise HTTPException(status_code=401, detail="Autenticação obrigatória via JWT.")
 
     payload = decode_access_token(raw_token)
@@ -125,4 +125,12 @@ async def require_authenticated_user(
     # Credencial do Claude por usuário (config.CURRENT_USER_ID): os subprocessos do
     # CLI desta requisição rodam com a conta Claude de quem a fez.
     config.CURRENT_USER_ID.set(str(user.get("id") or sub))
-    return user
+    return _with_active_org(user)
+
+
+def _with_active_org(user: dict[str, Any]) -> dict[str, Any]:
+    """Anota no usuário a org ativa e o papel nela, e grava ``config.CURRENT_ORG_ID``."""
+    org_id, org_role = database.resolve_active_org(user)
+    config.CURRENT_ORG_ID.set(org_id)
+    config.CURRENT_ORG_ROLE.set(org_role)
+    return {**user, "active_org_id": org_id, "org_role": org_role}

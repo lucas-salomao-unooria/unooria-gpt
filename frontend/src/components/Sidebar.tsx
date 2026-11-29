@@ -636,7 +636,7 @@ export function Sidebar({
                   alt=""
                 />
                 <span className="truncate">
-                  {organization?.name || "Organização"}
+                  {organization?.id ? organization.name : "Sem organização"}
                 </span>
               </div>
             </div>

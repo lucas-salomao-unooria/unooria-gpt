@@ -155,12 +155,26 @@ export interface GoogleAuthConfigResponse {
   login_url: string;
 }
 
+export interface OrganizationSummaryOut {
+  id: string;
+  name: string;
+  domain: string;
+  role: "admin" | "member";
+  member_count: number;
+  is_active: boolean;
+}
+
+/** Org ativa de quem pede; `id` nulo quando a pessoa não está em nenhuma. */
 export interface OrganizationDetailOut {
+  id: string | null;
   name: string;
   domain: string;
   updated_at: string;
+  /** Papel do usuário atual na org ativa. */
+  role: "admin" | "member" | null;
   current_user: OrgUserOut;
   users: OrgUserOut[];
+  organizations: OrganizationSummaryOut[];
 }
 
 export interface ProjectShareOut {

@@ -1415,6 +1415,31 @@ export async function updateOrganization(patch: {
   });
 }
 
+export async function createOrganization(payload: {
+  name: string;
+  domain?: string;
+}): Promise<OrganizationDetailOut> {
+  return requestJson<OrganizationDetailOut>("/api/organizations", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function activateOrganization(
+  orgId: string
+): Promise<OrganizationDetailOut> {
+  return requestJson<OrganizationDetailOut>(
+    `/api/organizations/${encodeURIComponent(orgId)}/activate`,
+    { method: "POST" }
+  );
+}
+
+export async function leaveOrganization(): Promise<OrganizationDetailOut> {
+  return requestJson<OrganizationDetailOut>("/api/organization/leave", {
+    method: "POST",
+  });
+}
+
 export async function createOrgUser(payload: {
   name: string;
   email: string;
