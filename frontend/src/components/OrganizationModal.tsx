@@ -3,30 +3,72 @@
 import React, { useState } from "react";
 import {
   Building2,
-  Check,
+  CheckCircle2,
+  Clock,
   Loader2,
   Save,
   Shield,
   Trash2,
-  UserCheck,
   UserPlus,
   X,
 } from "lucide-react";
 import {
   createOrgUser,
   deleteOrgUser,
-  getActiveUserId,
-  setActiveUserId,
   updateOrganization,
+  updateOrgUserRole,
 } from "@/lib/api";
-import type { OrganizationDetailOut } from "@/lib/types";
+import type { OrganizationDetailOut, OrgUserOut } from "@/lib/types";
+
+const BADGE =
+  "inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-medium";
+
+function MemberStatus({ user }: { user: OrgUserOut }) {
+  if (user.status !== "active") {
+    return (
+      <span
+        className={`${BADGE} bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]`}
+        title="Cadastrado, mas ainda não entrou. Ao fazer login com este e-mail, entra na organização."
+      >
+        <Clock className="w-2.5 h-2.5" />
+        Convidado
+      </span>
+    );
+  }
+  return (
+    <>
+      <span
+        className={`${BADGE} bg-[var(--success-soft)] border-transparent text-[var(--success)]`}
+        title={user.last_login_at ? `Último acesso: ${new Date(user.last_login_at).toLocaleString("pt-BR")}` : undefined}
+      >
+        <CheckCircle2 className="w-2.5 h-2.5" />
+        Ativo
+      </span>
+      {user.claude_connected === false && (
+        <span
+          className={`${BADGE} bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]`}
+          title="Já entrou, mas ainda não conectou a própria conta Claude."
+        >
+          Claude não conectado
+        </span>
+      )}
+      {user.claude_connected === true && (
+        <span
+          className={`${BADGE} bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]`}
+          title="Conta Claude própria conectada."
+        >
+          Claude conectado
+        </span>
+      )}
+    </>
+  );
+}
 
 interface OrganizationModalProps {
   open: boolean;
   organization: OrganizationDetailOut | null;
   onClose: () => void;
   onOrganizationChanged: () => Promise<void> | void;
-  onActiveUserChanged: () => Promise<void> | void;
 }
 
 export function OrganizationModal({
@@ -34,7 +76,6 @@ export function OrganizationModal({
   organization,
   onClose,
   onOrganizationChanged,
-  onActiveUserChanged,
 }: OrganizationModalProps) {
   const [orgName, setOrgName] = useState(organization?.name || "");
   const [orgDomain, setOrgDomain] = useState(organization?.domain || "");
@@ -46,13 +87,14 @@ export function OrganizationModal({
 
   const [busy, setBusy] = useState(false);
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
+  const [roleUserId, setRoleUserId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   if (!open) return null;
 
-  const activeUserId =
-    getActiveUserId() || organization?.current_user?.id || null;
+  const currentUserId = organization?.current_user?.id || null;
+  const isAdmin = organization?.current_user?.role === "admin";
 
   const startEditOrg = () => {
     setOrgName(organization?.name || "");
@@ -115,20 +157,20 @@ export function OrganizationModal({
     }
   };
 
-  const handleSwitchActiveUser = async (userId: string) => {
-    setBusy(true);
+  const handleChangeRole = async (userId: string, role: "admin" | "member") => {
+    setRoleUserId(userId);
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      setActiveUserId(userId);
-      await onActiveUserChanged();
-      setSuccessMsg("Perfil ativo alternado com sucesso.");
+      await updateOrgUserRole(userId, role);
+      await onOrganizationChanged();
+      setSuccessMsg(role === "admin" ? "Membro promovido a admin." : "Admin passou a membro.");
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : "Erro ao alternar perfil ativo."
+        err instanceof Error ? err.message : "Não foi possível alterar o papel."
       );
     } finally {
-      setBusy(false);
+      setRoleUserId(null);
     }
   };
 
@@ -138,12 +180,7 @@ export function OrganizationModal({
     setSuccessMsg(null);
     try {
       await deleteOrgUser(userId);
-      if (getActiveUserId() === userId) {
-        setActiveUserId(null);
-        await onActiveUserChanged();
-      } else {
-        await onOrganizationChanged();
-      }
+      await onOrganizationChanged();
       setSuccessMsg("Membro removido da organização.");
     } catch (err) {
       setErrorMsg(
@@ -171,11 +208,11 @@ export function OrganizationModal({
             </div>
             <div>
               <h2 className="font-[family-name:var(--font-display)] text-base font-semibold text-[var(--text-primary)]">
-                Organização & Perfis
+                Organização
               </h2>
               <p className="text-xs text-[var(--text-secondary)]">
-                Gerencie membros da organização e alterne o perfil ativo para
-                colaborar
+                Quem faz parte da organização vê os projetos e recursos
+                compartilhados com ela
               </p>
             </div>
           </div>
@@ -260,6 +297,7 @@ export function OrganizationModal({
                     {organization?.users.length || 0} membro(s)
                   </div>
                 </div>
+                {isAdmin && (
                 <button
                   type="button"
                   onClick={startEditOrg}
@@ -267,19 +305,25 @@ export function OrganizationModal({
                 >
                   Editar
                 </button>
+                )}
               </div>
             )}
           </div>
 
           {/* Adicionar Novo Membro */}
+          {isAdmin && (
           <form
             onSubmit={handleCreateUser}
             className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3"
           >
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
               <UserPlus className="w-4 h-4 text-[var(--accent)]" />
-              <span>Cadastrar novo membro</span>
+              <span>Adicionar membro</span>
             </div>
+            <p className="text-[11px] text-[var(--text-secondary)] -mt-1">
+              A pessoa entra na organização ao fazer login com este e-mail e
+              conecta a própria conta Claude.
+            </p>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <input
                 type="text"
@@ -322,11 +366,16 @@ export function OrganizationModal({
               </div>
             </div>
           </form>
+          )}
 
           {/* Diretório de Membros */}
           <div className="space-y-2">
             <div className="text-xs font-semibold text-[var(--text-primary)]">
-              Diretório de Membros (clique para alternar perfil ativo)
+              Membros{" "}
+              <span className="font-normal text-[var(--text-secondary)]">
+                · Admin gerencia a organização e seus membros; membro vê e usa
+                o que é compartilhado com ela
+              </span>
             </div>
             <div className="rounded-2xl border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
               {!organization || organization.users.length === 0 ? (
@@ -335,41 +384,55 @@ export function OrganizationModal({
                 </div>
               ) : (
                 organization.users.map((user) => {
-                  const isActive = user.id === activeUserId;
+                  const isMe = user.id === currentUserId;
                   const isDeleting = deletingUserId === user.id;
+                  const isChangingRole = roleUserId === user.id;
+                  const canManage = isAdmin && !isMe && !user.is_default;
                   return (
                     <div
                       key={user.id}
-                      className={`flex items-center justify-between gap-3 px-4 py-3 ${
-                        isActive ? "bg-[var(--accent-soft)]/50" : ""
-                      }`}
+                      className="flex items-center justify-between gap-3 px-4 py-3"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold text-white shrink-0"
-                          style={{
-                            backgroundColor:
-                              user.avatar_color || "var(--accent)",
-                          }}
-                        >
-                          {user.name.slice(0, 2).toUpperCase()}
-                        </div>
+                        {user.picture_url ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={user.picture_url}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            className="w-8 h-8 rounded-full shrink-0 object-cover"
+                          />
+                        ) : (
+                          <div
+                            className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold text-white shrink-0"
+                            style={{
+                              backgroundColor:
+                                user.avatar_color || "var(--accent)",
+                            }}
+                          >
+                            {user.name.slice(0, 2).toUpperCase()}
+                          </div>
+                        )}
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
                               {user.name}
+                              {isMe && (
+                                <span className="font-normal text-[var(--text-secondary)]">
+                                  {" "}
+                                  (você)
+                                </span>
+                              )}
                             </span>
-                            {user.role === "admin" && (
-                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] font-medium text-[var(--text-secondary)]">
+                            {user.role === "admin" && !canManage && (
+                              <span
+                                className={`${BADGE} bg-[var(--bg-elevated)] border-[var(--border-subtle)] text-[var(--text-secondary)]`}
+                              >
                                 <Shield className="w-2.5 h-2.5 text-[var(--accent)]" />
                                 Admin
                               </span>
                             )}
-                            {user.is_default && (
-                              <span className="px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] text-[var(--text-secondary)]">
-                                Padrão
-                              </span>
-                            )}
+                            <MemberStatus user={user} />
                           </div>
                           <div className="text-[11px] text-[var(--text-secondary)] truncate">
                             {user.email}
@@ -377,31 +440,30 @@ export function OrganizationModal({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {isActive ? (
-                          <span className="inline-flex items-center gap-1 rounded-full bg-[var(--success-soft)] text-[var(--success)] px-3 py-1 text-[11px] font-semibold">
-                            <Check className="w-3 h-3" />
-                            Perfil ativo
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleSwitchActiveUser(user.id)}
-                            className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] transition-colors disabled:opacity-50"
+                      {canManage && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <select
+                            value={user.role === "admin" ? "admin" : "member"}
+                            disabled={isChangingRole || busy}
+                            onChange={(e) =>
+                              handleChangeRole(
+                                user.id,
+                                e.target.value as "admin" | "member"
+                              )
+                            }
+                            aria-label={`Papel de ${user.name}`}
+                            className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)] disabled:opacity-50"
                           >
-                            <UserCheck className="w-3 h-3 text-[var(--accent)]" />
-                            Usar perfil
-                          </button>
-                        )}
-
-                        {!user.is_default && (
+                            <option value="member">Membro</option>
+                            <option value="admin">Admin</option>
+                          </select>
                           <button
                             type="button"
                             disabled={isDeleting || busy}
                             onClick={() => handleDeleteUser(user.id)}
                             className="p-1.5 rounded-full text-[var(--text-secondary)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-50"
-                            title="Remover membro"
+                            title="Remover da organização"
+                            aria-label={`Remover ${user.name} da organização`}
                           >
                             {isDeleting ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -409,8 +471,8 @@ export function OrganizationModal({
                               <Trash2 className="w-3.5 h-3.5" />
                             )}
                           </button>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })

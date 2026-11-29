@@ -140,6 +140,11 @@ export interface OrgUserOut {
   picture_url?: string;
   is_default: boolean;
   created_at: string;
+  /** "invited": cadastrado, ainda não entrou; "active": já fez login. */
+  status?: "invited" | "active";
+  last_login_at?: string | null;
+  /** Conta Claude conectada (null quando as credenciais não são por usuário). */
+  claude_connected?: boolean | null;
 }
 
 export interface GoogleAuthConfigResponse {

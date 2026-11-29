@@ -57,31 +57,6 @@ export const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
 ).replace(/\/+$/, "");
 
-const ACTIVE_USER_STORAGE_KEY = "gerador_active_user_id";
-
-export function getActiveUserId(): string | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const val = window.localStorage.getItem(ACTIVE_USER_STORAGE_KEY);
-    return val && val.trim() ? val.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-export function setActiveUserId(userId: string | null): void {
-  if (typeof window === "undefined") return;
-  try {
-    if (userId && userId.trim()) {
-      window.localStorage.setItem(ACTIVE_USER_STORAGE_KEY, userId.trim());
-    } else {
-      window.localStorage.removeItem(ACTIVE_USER_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
 export class ApiError extends Error {
   status: number;
   detail: string;
@@ -370,15 +345,8 @@ function normalizeConversationSummary(
   };
 }
 
-function getActiveUserHeaders(): Record<string, string> {
-  const activeUserId = getActiveUserId();
-  return activeUserId ? { "X-User-Id": activeUserId } : {};
-}
-
 export function getAuthHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    ...getActiveUserHeaders(),
-  };
+  const headers: Record<string, string> = {};
   const token = getStoredJwt();
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
@@ -1456,6 +1424,16 @@ export async function createOrgUser(payload: {
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export async function updateOrgUserRole(
+  userId: string,
+  role: "admin" | "member"
+): Promise<OrgUserOut> {
+  return requestJson<OrgUserOut>(
+    `/api/organization/users/${encodeURIComponent(userId)}`,
+    { method: "PATCH", body: JSON.stringify({ role }) }
+  );
 }
 
 export async function deleteOrgUser(

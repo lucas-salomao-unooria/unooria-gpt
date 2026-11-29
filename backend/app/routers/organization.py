@@ -11,6 +11,7 @@ from app.schemas import (
     OrganizationUpdateRequest,
     OrgUserCreateRequest,
     OrgUserOut,
+    OrgUserRoleUpdateRequest,
 )
 from app.services import project_service
 
@@ -28,20 +29,36 @@ async def get_organization(
 @router.patch("", response_model=OrganizationDetailOut)
 async def update_organization(
     payload: OrganizationUpdateRequest,
-    current_user: dict[str, Any] = Depends(project_service.get_current_user),
+    current_user: dict[str, Any] = Depends(project_service.require_org_admin),
 ) -> OrganizationDetailOut:
-    """Atualiza o nome e/ou domínio da organização."""
+    """Atualiza o nome e/ou domínio da organização (somente admin)."""
     return project_service.update_organization(payload, current_user)
 
 
 @router.post("/users", response_model=OrgUserOut, status_code=201)
-async def create_org_user(payload: OrgUserCreateRequest) -> OrgUserOut:
-    """Adiciona um novo membro à organização."""
+async def create_org_user(
+    payload: OrgUserCreateRequest,
+    _admin: dict[str, Any] = Depends(project_service.require_org_admin),
+) -> OrgUserOut:
+    """Convida um membro: ele entra na organização ao fazer login com o mesmo e-mail."""
     return project_service.create_org_user(payload)
 
 
+@router.patch("/users/{user_id}", response_model=OrgUserOut)
+async def update_org_user(
+    user_id: str,
+    payload: OrgUserRoleUpdateRequest,
+    _admin: dict[str, Any] = Depends(project_service.require_org_admin),
+) -> OrgUserOut:
+    """Altera o papel (admin/membro) de um membro (somente admin)."""
+    return project_service.update_org_user_role(user_id, payload.role)
+
+
 @router.delete("/users/{user_id}")
-async def delete_org_user(user_id: str) -> dict[str, bool | str]:
-    """Remove um membro da organização."""
-    deleted = project_service.delete_org_user(user_id)
+async def delete_org_user(
+    user_id: str,
+    current_user: dict[str, Any] = Depends(project_service.require_org_admin),
+) -> dict[str, bool | str]:
+    """Remove um membro da organização (somente admin)."""
+    deleted = project_service.delete_org_user(user_id, current_user)
     return {"deleted": deleted, "id": user_id}

@@ -1033,21 +1033,7 @@ export default function HomePage() {
     });
   };
 
-  const handleActiveUserChanged = async () => {
-    await Promise.all([
-      refreshOrganization(),
-      refreshProjects(),
-      refreshConversations(),
-      refreshDocuments(),
-      refreshAllArtifacts(),
-      refreshMcp(false),
-      refreshOrgRegistry(false),
-      refreshDesignOverview(),
-    ]);
-    if (selectedProjectId) {
-      await loadProjectDetail(selectedProjectId);
-    }
-  };
+
 
   const router = useRouter();
   const handlePlatformLogout = useCallback(async () => {
@@ -1595,7 +1581,6 @@ export default function HomePage() {
         organization={organization}
         onClose={() => setOrgModalOpen(false)}
         onOrganizationChanged={refreshOrganization}
-        onActiveUserChanged={handleActiveUserChanged}
       />
     </div>
   );

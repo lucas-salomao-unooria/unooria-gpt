@@ -72,6 +72,13 @@ def client(isolated_env: Path) -> TestClient:
         yield test_client
 
 
+def _auth_as(user_id: str) -> dict[str, str]:
+    """Cabeçalho de autenticação JWT de um membro (cada pessoa age como ela mesma)."""
+    user = database.get_org_user(user_id)
+    assert user is not None
+    return {"Authorization": f"Bearer {jwt_auth_service.create_access_token(user)}"}
+
+
 def _make_docx_bytes() -> bytes:
     doc = DocxDocument()
     doc.add_heading("Plano de Missão", level=1)
@@ -923,8 +930,8 @@ def test_organization_projects_sharing_rbac_and_instructions(
     assert proj["current_user_role"] == "owner"
 
     # Sem share, Alice e Bob não têm acesso ao projeto privado
-    assert client.get(f"/api/projects/{proj_id}", headers={"X-User-Id": alice_id}).status_code == 403
-    assert client.get("/api/projects", headers={"X-User-Id": bob_id}).json() == []
+    assert client.get(f"/api/projects/{proj_id}", headers=_auth_as(alice_id)).status_code == 403
+    assert client.get("/api/projects", headers=_auth_as(bob_id)).json() == []
 
     # Compartilhar com Alice (editor) e com novo e-mail (auto-cria na organização como viewer)
     r_share_alice = client.post(
@@ -945,7 +952,7 @@ def test_organization_projects_sharing_rbac_and_instructions(
     # Upload de documento no projeto por editor (Alice) deve funcionar; por viewer (Carol) deve dar 403
     r_doc_ok = client.post(
         "/api/documents/upload",
-        headers={"X-User-Id": alice_id},
+        headers=_auth_as(alice_id),
         data={"project_id": proj_id},
         files={"file": ("diretriz.md", "# Diretriz\n\nRegra de ouro.".encode("utf-8"), "text/markdown")},
     )
@@ -953,7 +960,7 @@ def test_organization_projects_sharing_rbac_and_instructions(
 
     r_doc_forbidden = client.post(
         "/api/documents/upload",
-        headers={"X-User-Id": carol_id},
+        headers=_auth_as(carol_id),
         data={"project_id": proj_id},
         files={"file": ("negado.txt", b"bloqueado", "text/plain")},
     )
@@ -963,14 +970,14 @@ def test_organization_projects_sharing_rbac_and_instructions(
     assert (
         client.patch(
             f"/api/projects/{proj_id}",
-            headers={"X-User-Id": carol_id},
+            headers=_auth_as(carol_id),
             json={"name": "Hack"},
         ).status_code
         == 403
     )
     r_viewer_chat = client.post(
         "/api/chat/stream",
-        headers={"X-User-Id": carol_id},
+        headers=_auth_as(carol_id),
         json={"project_id": proj_id, "message": "Posso enviar mensagem?"},
     )
     assert r_viewer_chat.status_code == 200
@@ -1018,7 +1025,7 @@ def test_organization_projects_sharing_rbac_and_instructions(
 
     r_editor_chat = client.post(
         "/api/chat/stream",
-        headers={"X-User-Id": alice_id},
+        headers=_auth_as(alice_id),
         json={"project_id": proj_id, "message": "Avalie o cenário."},
     )
     assert r_editor_chat.status_code == 200
@@ -1028,7 +1035,7 @@ def test_organization_projects_sharing_rbac_and_instructions(
     assert "diretriz.md" in captured_queries[0]
 
     # 4. Acesso por share_token para Bob (mesmo privado, recebe papel viewer no detalhe)
-    r_shared = client.get(f"/api/projects/shared/{share_token}", headers={"X-User-Id": bob_id})
+    r_shared = client.get(f"/api/projects/shared/{share_token}", headers=_auth_as(bob_id))
     assert r_shared.status_code == 200
     shared_detail = r_shared.json()
     assert shared_detail["id"] == proj_id
@@ -1041,8 +1048,8 @@ def test_organization_projects_sharing_rbac_and_instructions(
     assert r_regen.status_code == 200
     new_token = r_regen.json()["share_token"]
     assert new_token != share_token
-    assert client.get(f"/api/projects/shared/{share_token}", headers={"X-User-Id": bob_id}).status_code == 404
-    assert client.get(f"/api/projects/shared/{new_token}", headers={"X-User-Id": bob_id}).status_code == 200
+    assert client.get(f"/api/projects/shared/{share_token}", headers=_auth_as(bob_id)).status_code == 404
+    assert client.get(f"/api/projects/shared/{new_token}", headers=_auth_as(bob_id)).status_code == 200
 
     # 5. Visibilidade organization libera acesso para Bob automaticamente
     r_vis = client.patch(
@@ -1050,12 +1057,12 @@ def test_organization_projects_sharing_rbac_and_instructions(
         json={"visibility": "organization", "org_default_role": "viewer"},
     )
     assert r_vis.status_code == 200
-    bob_projects = client.get("/api/projects", headers={"X-User-Id": bob_id}).json()
+    bob_projects = client.get("/api/projects", headers=_auth_as(bob_id)).json()
     assert len(bob_projects) == 1
     assert bob_projects[0]["current_user_role"] == "viewer"
 
     # Apenas owner pode excluir projeto; editor (Alice) recebe 403
-    assert client.delete(f"/api/projects/{proj_id}", headers={"X-User-Id": alice_id}).status_code == 403
+    assert client.delete(f"/api/projects/{proj_id}", headers=_auth_as(alice_id)).status_code == 403
     assert client.delete(f"/api/projects/{proj_id}").status_code == 200
     assert client.get(f"/api/projects/{proj_id}").status_code == 404
 
@@ -3362,3 +3369,68 @@ def test_install_org_plugin_recusa_duplicata_do_synced(client, monkeypatch, tmp_
     assert res.ok is False
     assert "já vem instalado pela organização" in res.message
     assert not any(c[:2] == ["plugin", "install"] for c in calls)
+
+
+def test_org_members_admin_only_no_impersonation_and_invite_link(client: TestClient) -> None:
+    # Admin (usuário padrão do fixture) convida membros.
+    r_admin2 = client.post(
+        "/api/organization/users",
+        json={"name": "Isa", "email": "Isa@Empresa.com", "role": "admin"},
+    )
+    assert r_admin2.status_code == 201
+    isa = r_admin2.json()
+    assert isa["status"] == "invited"
+    assert isa["email"] == "isa@empresa.com"
+    r_member = client.post(
+        "/api/organization/users",
+        json={"name": "Felipe", "email": "felipe@empresa.com", "role": "member"},
+    )
+    felipe_id = r_member.json()["id"]
+
+    # Usuário-semente fica fora da lista quando o login é obrigatório.
+    users = client.get("/api/organization").json()["users"]
+    assert {u["email"] for u in users} == {"isa@empresa.com", "felipe@empresa.com"}
+
+    # Membro comum não gerencia a org.
+    as_felipe = _auth_as(felipe_id)
+    assert client.patch("/api/organization", json={"name": "X"}, headers=as_felipe).status_code == 403
+    assert (
+        client.post(
+            "/api/organization/users",
+            json={"name": "Z", "email": "z@empresa.com"},
+            headers=as_felipe,
+        ).status_code
+        == 403
+    )
+    assert client.delete(f"/api/organization/users/{isa['id']}", headers=as_felipe).status_code == 403
+    assert (
+        client.patch(
+            f"/api/organization/users/{felipe_id}", json={"role": "admin"}, headers=as_felipe
+        ).status_code
+        == 403
+    )
+
+    # X-User-Id não troca mais de perfil.
+    me = client.get("/api/organization", headers={**as_felipe, "X-User-Id": isa["id"]}).json()
+    assert me["current_user"]["id"] == felipe_id
+
+    # Último admin não pode ser rebaixado nem removido; a si mesmo também não.
+    as_isa = _auth_as(isa["id"])
+    r_demote = client.patch(f"/api/organization/users/{isa['id']}", json={"role": "member"}, headers=as_isa)
+    assert r_demote.status_code == 400
+    assert client.delete(f"/api/organization/users/{isa['id']}", headers=as_isa).status_code == 400
+
+    # Promover Felipe libera rebaixar Isa.
+    r_promote = client.patch(f"/api/organization/users/{felipe_id}", json={"role": "admin"}, headers=as_isa)
+    assert r_promote.status_code == 200
+    assert r_promote.json()["role"] == "admin"
+    assert client.patch(f"/api/organization/users/{isa['id']}", json={"role": "member"}).status_code == 200
+
+    # Primeiro login com o mesmo e-mail vincula ao cadastro convidado (mesmo ID).
+    logged = database.upsert_google_user(
+        google_sub="google-isa", email="isa@empresa.com", name="Isabela"
+    )
+    assert logged["id"] == isa["id"]
+    users = {u["id"]: u for u in client.get("/api/organization").json()["users"]}
+    assert users[isa["id"]]["status"] == "active"
+    assert users[felipe_id]["status"] == "invited"

@@ -1253,6 +1253,14 @@ def create_org_user(
         return _row_to_org_user(row)
 
 
+def update_org_user_role(user_id: str, role: str) -> dict[str, Any] | None:
+    """Altera o papel de um membro da organização."""
+    with get_connection() as conn:
+        conn.execute("UPDATE org_users SET role = ? WHERE id = ?", (role, user_id))
+        row = conn.execute("SELECT * FROM org_users WHERE id = ?", (user_id,)).fetchone()
+        return _row_to_org_user(row) if row else None
+
+
 def delete_org_user(user_id: str) -> bool:
     """Remove um membro da organização."""
     with get_connection() as conn:

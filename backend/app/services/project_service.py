@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 import uuid
 from typing import Any, Literal
 
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, HTTPException
 
-from app import database
+from app import config, database
 from app.schemas import (
     ConversationOut,
     DocumentMetadata,
@@ -54,14 +55,36 @@ def resolve_user(user_id: str | None) -> dict[str, Any]:
 
 async def get_current_user(
     auth_user: dict[str, Any] = Depends(jwt_auth_service.require_authenticated_user),
-    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
 ) -> dict[str, Any]:
-    """Dependência FastAPI que resolve o usuário autenticado via JWT (permitindo ``X-User-Id`` apenas para admins)."""
-    if x_user_id and x_user_id.strip() and auth_user.get("role") == "admin":
-        target = database.get_org_user(x_user_id.strip())
-        if target:
-            return target
+    """Dependência FastAPI que devolve o usuário autenticado pelo JWT.
+
+    Não existe troca de perfil: cada pessoa age sempre como ela mesma, com os
+    próprios dados e a própria conta Claude.
+    """
     return auth_user
+
+
+async def require_org_admin(
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Exige que o usuário autenticado seja admin da organização."""
+    if current_user.get("role") != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="Apenas administradores da organização podem fazer isso.",
+        )
+    return current_user
+
+
+def _claude_connected(user_id: str) -> bool | None:
+    """Indica se o membro já conectou a conta Claude (só no modo multiusuário)."""
+    if not config.claude_credentials_per_user():
+        return None
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", user_id)
+    base = config.CLAUDE_USERS_DIR / key
+    return (base / "config" / ".credentials.json").is_file() or (
+        base / "subscription_token.json"
+    ).is_file()
 
 
 def _to_org_user_out(user: dict[str, Any]) -> OrgUserOut:
@@ -74,13 +97,34 @@ def _to_org_user_out(user: dict[str, Any]) -> OrgUserOut:
         picture_url=user.get("picture_url") or "",
         is_default=bool(user.get("is_default")),
         created_at=user["created_at"],
+        status="active" if (user.get("google_sub") or user.get("last_login_at")) else "invited",
+        last_login_at=user.get("last_login_at"),
+        claude_connected=_claude_connected(user["id"]),
+    )
+
+
+def _visible_org_users() -> list[dict[str, Any]]:
+    """Membros listados na organização.
+
+    Com login obrigatório, o usuário-semente "Você (Administrador)" não é uma
+    pessoa (ninguém entra com ele), então fica fora da lista.
+    """
+    users = database.list_org_users()
+    if config.is_auth_required():
+        users = [u for u in users if not u.get("is_default")]
+    return users
+
+
+def _count_admins(exclude_id: str | None = None) -> int:
+    return sum(
+        1 for u in _visible_org_users() if u.get("role") == "admin" and u["id"] != exclude_id
     )
 
 
 def get_organization_detail(current_user: dict[str, Any]) -> OrganizationDetailOut:
     """Retorna os dados da organização, usuário atual e lista de membros."""
     settings = database.get_organization_settings()
-    users = [_to_org_user_out(u) for u in database.list_org_users()]
+    users = [_to_org_user_out(u) for u in _visible_org_users()]
     return OrganizationDetailOut(
         name=settings["name"],
         domain=settings["domain"],
@@ -122,8 +166,8 @@ def create_org_user(payload: OrgUserCreateRequest) -> OrgUserOut:
     return _to_org_user_out(user)
 
 
-def delete_org_user(user_id: str) -> bool:
-    """Remove um membro da organização, protegendo o administrador padrão."""
+def delete_org_user(user_id: str, current_user: dict[str, Any]) -> bool:
+    """Remove um membro da organização, protegendo o usuário padrão e o último admin."""
     user = database.get_org_user(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="Membro não encontrado.")
@@ -132,7 +176,31 @@ def delete_org_user(user_id: str) -> bool:
             status_code=400,
             detail="Não é possível remover o usuário administrador padrão da organização.",
         )
+    if user_id == current_user.get("id"):
+        raise HTTPException(status_code=400, detail="Você não pode remover a si mesmo.")
+    if user.get("role") == "admin" and _count_admins(exclude_id=user_id) == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="A organização precisa de pelo menos um administrador.",
+        )
     return database.delete_org_user(user_id)
+
+
+def update_org_user_role(user_id: str, role: str) -> OrgUserOut:
+    """Altera o papel (admin/membro) de um membro, sem deixar a org sem admin."""
+    user = database.get_org_user(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Membro não encontrado.")
+    if user.get("is_default"):
+        raise HTTPException(status_code=400, detail="O usuário padrão não pode ser alterado.")
+    if user.get("role") == "admin" and role != "admin" and _count_admins(exclude_id=user_id) == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="A organização precisa de pelo menos um administrador.",
+        )
+    updated = database.update_org_user_role(user_id, role)
+    assert updated is not None
+    return _to_org_user_out(updated)
 
 
 def resolve_project_role(project: dict[str, Any], user_id: str) -> ProjectRole | None:

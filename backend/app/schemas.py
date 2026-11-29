@@ -232,6 +232,15 @@ class OrgUserOut(BaseModel):
     picture_url: str = ""
     is_default: bool = False
     created_at: str
+    # "invited": cadastrado por um admin, ainda não entrou; "active": já fez login.
+    status: Literal["invited", "active"] = "invited"
+    last_login_at: str | None = None
+    # Conta Claude conectada (None quando as credenciais não são por usuário).
+    claude_connected: bool | None = None
+
+
+class OrgUserRoleUpdateRequest(BaseModel):
+    role: Literal["admin", "member"]
 
 
 class OrgUserCreateRequest(BaseModel):
