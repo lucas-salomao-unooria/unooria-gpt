@@ -253,7 +253,11 @@ def _build_agent_options(
     use_org_registry = database.get_use_org_registry()
     custom_mcps = mcp_service.build_sdk_mcp_servers(project_id=effective_project_id)
 
-    env = config.build_sanitized_subprocess_env()
+    env = (
+        config.build_org_sync_session_env()
+        if use_org_registry
+        else config.build_sanitized_subprocess_env()
+    )
     env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "true" if use_org_mcps else "false"
 
     allowed_tools = (

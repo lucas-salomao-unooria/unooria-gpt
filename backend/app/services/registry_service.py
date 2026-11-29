@@ -1789,8 +1789,152 @@ def _run_org_sync_session() -> subprocess.CompletedProcess[bytes]:
             capture_output=True,
             timeout=_ORG_SYNC_TIMEOUT_SECONDS,
             cwd=cwd,
-            env=config.build_sanitized_subprocess_env(),
+            env=config.build_org_sync_session_env(),
         )
+
+
+# Sobras do sync com o claude.ai. Gerações antigas só saem depois de a vigente
+# estar em disco há um tempo (uma resposta em andamento pode estar lendo a
+# anterior); downloads interrompidos em ``.staging`` e cache de plugin da org
+# desinstalado saem depois de 1 h sem mudança.
+_STALE_GENERATION_GRACE_SECONDS = 10 * 60
+_STALE_LEFTOVER_SECONDS = 60 * 60
+_GENERATION_SUFFIX_RE = re.compile(r"^~g(\d+)$")
+
+
+def _synced_generation(dirname: str, name: str) -> int | None:
+    """0 para a pasta sem sufixo, N para ``nome~gN``; None se for de outro plugin."""
+    if dirname == name:
+        return 0
+    if not dirname.startswith(name):
+        return None
+    match = _GENERATION_SUFFIX_RE.match(dirname[len(name):])
+    return int(match.group(1)) if match else None
+
+
+def _newest_mtime(path: Path) -> float:
+    """Mtime mais recente dentro de ``path`` (pastas no gcsfuse nem sempre têm mtime)."""
+    newest: float | None = None
+    try:
+        for child in path.rglob("*"):
+            if child.is_file():
+                mtime = child.stat().st_mtime
+                newest = mtime if newest is None else max(newest, mtime)
+        if newest is None:
+            newest = path.stat().st_mtime
+    except OSError:
+        pass
+    return newest or 0.0
+
+
+def _remove_tree(path: Path) -> bool:
+    try:
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        logger.warning("Não deu para remover %s: %s", path, exc)
+        return False
+
+
+def prune_stale_synced_items(now: float | None = None) -> list[str]:
+    """Apaga o que o sync da org deixou para trás e que nenhuma sessão nova usa.
+
+    - gerações anteriores à que o ``manifest.json`` aponta (``nome``, ``nome~gN``)
+      e o ``.meta.json`` de cada uma; gerações mais novas que a do manifest ficam
+      (podem ser um sync em andamento);
+    - ``.staging`` de plugins e skills sincronizados;
+    - cache de plugin de marketplace da org (``claudeai-*``) que não está mais
+      instalado.
+
+    Retorna o que foi removido, relativo à pasta do Claude do usuário.
+    """
+    now = time.time() if now is None else now
+    removed: list[Path] = []
+
+    plugins_root = _synced_plugins_dir()
+    if plugins_root.is_dir():
+        for bucket in plugins_root.iterdir():
+            manifest_file = bucket / "manifest.json"
+            if not bucket.is_dir() or not manifest_file.is_file():
+                continue
+            try:
+                data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            entries = data.get("plugins") if isinstance(data, dict) else None
+            for entry in entries if isinstance(entries, list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                keep = _resolve_synced_plugin_dir(bucket, name, entry.get("generation"))
+                if keep is None:
+                    continue
+                keep_gen = _synced_generation(keep.name, name)
+                if keep_gen is None:
+                    continue
+                if now - _newest_mtime(keep / ".claude-plugin") < _STALE_GENERATION_GRACE_SECONDS:
+                    continue
+                for candidate in bucket.iterdir():
+                    gen = _synced_generation(candidate.name, name)
+                    if gen is None or gen >= keep_gen or not candidate.is_dir():
+                        continue
+                    if _remove_tree(candidate):
+                        removed.append(candidate)
+                        _remove_tree(bucket / f"{candidate.name}.meta.json")
+
+    for root in (plugins_root, _synced_skills_dir()):
+        if not root.is_dir():
+            continue
+        for bucket in root.iterdir():
+            staging = bucket / ".staging"
+            if not bucket.is_dir() or not staging.is_dir():
+                continue
+            for leftover in staging.iterdir():
+                if now - _newest_mtime(leftover) >= _STALE_LEFTOVER_SECONDS and _remove_tree(leftover):
+                    removed.append(leftover)
+
+    plugins_home = plugins_root.parent
+    cache_root = plugins_home / "cache"
+    if cache_root.is_dir():
+        installed_paths: list[str] = []
+        try:
+            installed = json.loads((plugins_home / "installed_plugins.json").read_text(encoding="utf-8"))
+            for records in (installed.get("plugins") or {}).values():
+                for record in records if isinstance(records, list) else []:
+                    if isinstance(record, dict) and record.get("installPath"):
+                        installed_paths.append(str(record["installPath"]))
+        except FileNotFoundError:
+            pass
+        except Exception:
+            installed_paths = None  # type: ignore[assignment]
+        if installed_paths is not None:
+            for mp_dir in cache_root.iterdir():
+                if not mp_dir.is_dir() or not _is_org_hosted_marketplace(mp_dir.name):
+                    continue
+                prefix = str(mp_dir) + os.sep
+                in_use = any(p == str(mp_dir) or p.startswith(prefix) for p in installed_paths)
+                if in_use or now - _newest_mtime(mp_dir) < _STALE_LEFTOVER_SECONDS:
+                    continue
+                if _remove_tree(mp_dir):
+                    removed.append(mp_dir)
+
+    home = config.claude_home()
+    names: list[str] = []
+    for path in removed:
+        try:
+            names.append(str(path.relative_to(home)))
+        except ValueError:
+            names.append(str(path))
+    if names:
+        logger.info("Limpeza do sync da org: %s", ", ".join(names))
+    return names
 
 
 async def reconcile_org_plugins(force: bool = False) -> tuple[bool, list[str]]:
@@ -1889,6 +2033,19 @@ async def reconcile_org_plugins(force: bool = False) -> tuple[bool, list[str]]:
             if item_id in {i for i, _, _, _ in to_update} and new_v and old_v and new_v != old_v:
                 changed = True
                 notes.append(f'"{item_id.split("@", 1)[0]}" atualizado: v{old_v} → v{new_v}.')
+
+    try:
+        pruned = await asyncio.to_thread(prune_stale_synced_items)
+    except Exception as exc:
+        logger.warning("Falha na limpeza do sync da org: %s", exc)
+        pruned = []
+    if pruned:
+        changed = True
+        notes.append(
+            f"Limpeza: {len(pruned)} "
+            + ("item antigo removido" if len(pruned) == 1 else "itens antigos removidos")
+            + " (versões anteriores e downloads interrompidos)."
+        )
 
     if changed:
         invalidate_org_registry_cache()

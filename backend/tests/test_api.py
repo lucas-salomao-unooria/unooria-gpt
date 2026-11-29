@@ -3624,3 +3624,88 @@ def test_plugin_synced_usa_geracao_do_manifest(client, monkeypatch, tmp_path):
     produto = next(p for p in overview.plugins if p.name == "produto-missao")
     assert produto.install_path.endswith("produto-missao~g10")
 
+
+
+def test_limpeza_do_sync_da_org(client, monkeypatch, tmp_path):
+    """Gerações anteriores à do manifest, .staging parado e cache de plugin da org
+    desinstalado saem; geração vigente, mais nova e itens recentes ficam."""
+    import json as _json
+    import os as _os
+    import time as _time
+
+    from app import config as _config
+    from app.services import registry_service
+
+    home = tmp_path / "claude"
+    plugins_root = home / "plugins" / "synced"
+    skills_root = home / "skills" / "synced"
+    monkeypatch.setattr(registry_service, "_synced_plugins_dir", lambda: plugins_root)
+    monkeypatch.setattr(registry_service, "_synced_skills_dir", lambda: skills_root)
+    monkeypatch.setattr(_config, "claude_home", lambda: home)
+
+    now = _time.time()
+    old = now - 2 * 3600
+
+    def make(path, mtime=old, version="0.0.0"):
+        (path / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        f = path / ".claude-plugin" / "plugin.json"
+        f.write_text(_json.dumps({"version": version}), encoding="utf-8")
+        _os.utime(f, (mtime, mtime))
+
+    bucket = plugins_root / "b1"
+    bucket.mkdir(parents=True)
+    (bucket / "manifest.json").write_text(_json.dumps({"plugins": [
+        {"name": "produto", "generation": 4},
+        {"name": "produto-extra"},
+    ]}), encoding="utf-8")
+    for d in ("produto", "produto~g2", "produto~g4", "produto~g5", "produto-extra"):
+        make(bucket / d)
+        (bucket / f"{d}.meta.json").write_text("{}", encoding="utf-8")
+
+    for root in (plugins_root / "b1", skills_root / "s1"):
+        make(root / ".staging" / "11" / "velho")
+        make(root / ".staging" / "12" / "novo", mtime=now)
+
+    cache = home / "plugins" / "cache"
+    make(cache / "claudeai-desinstalado" / "x" / "0001")
+    make(cache / "claudeai-em-uso" / "y" / "0002")
+    make(cache / "outro-marketplace" / "z" / "1.0.0")
+    (home / "plugins" / "installed_plugins.json").write_text(_json.dumps({"version": 2, "plugins": {
+        "y@claudeai-em-uso": [{"installPath": str(cache / "claudeai-em-uso" / "y" / "0002")}],
+    }}), encoding="utf-8")
+
+    removed = registry_service.prune_stale_synced_items(now=now)
+
+    remaining = sorted(p.name for p in bucket.iterdir())
+    assert remaining == sorted([
+        ".staging", "manifest.json", "produto-extra", "produto-extra.meta.json",
+        "produto~g4", "produto~g4.meta.json", "produto~g5", "produto~g5.meta.json",
+    ])
+    for root in (plugins_root / "b1", skills_root / "s1"):
+        assert sorted(p.name for p in (root / ".staging").iterdir()) == ["12"]
+    assert sorted(p.name for p in cache.iterdir()) == ["claudeai-em-uso", "outro-marketplace"]
+    assert "plugins/synced/b1/produto" in removed and "plugins/cache/claudeai-desinstalado" in removed
+
+    # Geração vigente recém-chegada: as anteriores esperam (resposta em andamento).
+    make(bucket / "produto~g3")
+    make(bucket / "produto~g4", mtime=now)
+    registry_service.prune_stale_synced_items(now=now)
+    assert (bucket / "produto~g3").is_dir()
+
+
+def test_sessoes_esperam_o_sync_da_org(client, monkeypatch):
+    """Conversa (inclusive antiga, com resume) e Atualizar começam com a versão nova."""
+    from app import config as _config
+    from app.services import agent_service
+
+    env = _config.build_org_sync_session_env()
+    assert env["CLAUDE_CODE_SYNC_PLUGIN_INSTALL"] == "1"
+
+    monkeypatch.setattr(agent_service.database, "get_use_org_registry", lambda: True)
+    options = agent_service._build_agent_options(model=None, resume_session_id="sessao-antiga")
+    assert options.env["CLAUDE_CODE_SYNC_PLUGIN_INSTALL"] == "1"
+    assert options.resume == "sessao-antiga"
+
+    monkeypatch.setattr(agent_service.database, "get_use_org_registry", lambda: False)
+    options = agent_service._build_agent_options(model=None, resume_session_id=None)
+    assert "CLAUDE_CODE_SYNC_PLUGIN_INSTALL" not in options.env

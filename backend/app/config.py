@@ -128,6 +128,24 @@ def sanitize_claude_env() -> None:
         os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
 
 
+# Sessões headless (SDK e ``claude -p``) esperam o sync dos plugins e skills da
+# org com o claude.ai antes da primeira resposta e recarregam o registro. Sem
+# isso a sessão usa o que está em disco e a versão nova só vale na seguinte.
+ORG_SYNC_WAIT_ENV = {
+    "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1",
+    "CLAUDE_CODE_SYNC_PLUGINS_INSTALL_TIMEOUT_MS": "30000",
+    "CLAUDE_CODE_SYNC_SKILLS_WAIT_TIMEOUT_MS": "15000",
+}
+
+
+def build_org_sync_session_env() -> dict[str, str]:
+    """Ambiente sanitizado de uma sessão que deve começar com os plugins da org em dia."""
+    env = build_sanitized_subprocess_env()
+    for key, value in ORG_SYNC_WAIT_ENV.items():
+        env.setdefault(key, value)
+    return env
+
+
 def build_sanitized_subprocess_env() -> dict[str, str]:
     """Retorna uma cópia do ambiente atual sem chaves de API que sobrescrevam a assinatura."""
     env = os.environ.copy()
