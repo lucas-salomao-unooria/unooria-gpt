@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -51,6 +52,8 @@ def _synced_skills_dir() -> Path:
 
 def _user_skills_dir() -> Path:
     return config.claude_home() / "skills"
+logger = logging.getLogger(__name__)
+
 _ORG_CLI_CACHE_TTL_SECONDS = 60.0
 _ORG_CLI_CACHE = config.PerUserCache({
     "installed": None,
@@ -59,6 +62,11 @@ _ORG_CLI_CACHE = config.PerUserCache({
     "marketplaces_text": None,
     "expires_at": 0.0,
 })
+
+# Atualização automática dos plugins da org: no máximo a cada 30 min por conta,
+# ou na hora quando a pessoa clica em Atualizar.
+_ORG_RECONCILE_INTERVAL_SECONDS = 30 * 60
+_ORG_RECONCILE_STATE = config.PerUserCache({"last_run": 0.0})
 
 _ORG_MARKETPLACE_CLI_RE = re.compile(r"^[a-zA-Z0-9._/-]+$")
 _ORG_PLUGIN_SPEC_RE = re.compile(r"^[a-zA-Z0-9._/@-]+$")
@@ -1717,6 +1725,119 @@ def _list_plugin_skills(plugin_dir: Path | None) -> list[str]:
     )
 
 
+def _synced_plugin_names() -> set[str]:
+    """Nomes dos plugins que a org entrega já sincronizados (``plugins/synced``)."""
+    names: set[str] = set()
+    root = _synced_plugins_dir()
+    if not root.is_dir():
+        return names
+    for bucket in root.iterdir():
+        manifest_file = bucket / "manifest.json"
+        if not bucket.is_dir() or not manifest_file.is_file():
+            continue
+        try:
+            data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for entry in (data.get("plugins") if isinstance(data, dict) else None) or []:
+            if isinstance(entry, dict) and str(entry.get("name") or "").strip():
+                names.add(str(entry["name"]).strip())
+    return names
+
+
+def _is_org_hosted_marketplace(mp_name: str) -> bool:
+    """Marketplaces hospedados pela org no claude.ai (``claudeai-*``)."""
+    return mp_name.startswith("claudeai-")
+
+
+async def reconcile_org_plugins(force: bool = False) -> tuple[bool, list[str]]:
+    """Mantém os plugins da org que a pessoa instalou em dia com a organização.
+
+    - Cópia instalada pela pessoa (``nome@claudeai-*``) de um plugin que a org já
+      entrega sincronizado (``nome@synced``): a cópia sobrepõe a da org e congela
+      a versão, então é desinstalada e passa a valer a da org.
+    - Demais plugins de marketplaces da org: atualiza o marketplace e o plugin.
+
+    Retorna ``(rodou, notas)``; não roda de novo antes de 30 min, salvo ``force``.
+    """
+    last_run = float(_ORG_RECONCILE_STATE.get("last_run") or 0.0)
+    now_mono = time.monotonic()
+    if not force and last_run and now_mono - last_run < _ORG_RECONCILE_INTERVAL_SECONDS:
+        return False, []
+    if not _resolve_cli_path():
+        return False, []
+    _ORG_RECONCILE_STATE["last_run"] = now_mono
+
+    meta = await _fetch_org_cli_metadata(force_refresh=True)
+    synced_names = _synced_plugin_names()
+    notes: list[str] = []
+    changed = False
+    to_update: list[tuple[str, str, str, str]] = []  # (id, nome, marketplace, escopo)
+
+    for item in meta["installed"]:
+        item_id = str(item.get("id") or "").strip()
+        if "@" not in item_id or item_id.endswith("@synced"):
+            continue
+        p_name, mp_name = item_id.split("@", 1)
+        scope = str(item.get("scope") or "user").strip()
+        if not _is_org_hosted_marketplace(mp_name) or scope not in {"user", "project", "local"}:
+            continue
+        if p_name in synced_names:
+            try:
+                res = await asyncio.to_thread(
+                    _run_cli_sync, ["plugin", "uninstall", item_id, "--scope", scope], 30.0
+                )
+            except Exception as exc:
+                logger.warning("Falha ao remover cópia duplicada %s: %s", item_id, exc)
+                continue
+            if res.returncode == 0:
+                changed = True
+                notes.append(
+                    f'"{p_name}": cópia duplicada removida; agora vale a versão da organização.'
+                )
+            else:
+                logger.warning(
+                    "Falha ao remover cópia duplicada %s: %s",
+                    item_id,
+                    res.stderr.decode("utf-8", errors="replace").strip(),
+                )
+        else:
+            to_update.append((item_id, p_name, mp_name, scope))
+
+    if to_update:
+        versions_before = {
+            str(i.get("id")): str(i.get("version") or "") for i in meta["installed"]
+        }
+        for mp_name in sorted({mp for _, _, mp, _ in to_update}):
+            try:
+                await asyncio.to_thread(
+                    _run_cli_sync, ["plugin", "marketplace", "update", mp_name], 60.0
+                )
+            except Exception as exc:
+                logger.warning("Falha ao atualizar marketplace %s: %s", mp_name, exc)
+        for item_id, _, _, scope in to_update:
+            try:
+                await asyncio.to_thread(
+                    _run_cli_sync,
+                    ["plugin", "update", item_id, "--scope", scope, "--yes"],
+                    90.0,
+                )
+            except Exception as exc:
+                logger.warning("Falha ao atualizar plugin %s: %s", item_id, exc)
+        after = await _fetch_org_cli_metadata(force_refresh=True)
+        for item in after["installed"]:
+            item_id = str(item.get("id") or "")
+            new_v = str(item.get("version") or "")
+            old_v = versions_before.get(item_id, "")
+            if item_id in {i for i, _, _, _ in to_update} and new_v and old_v and new_v != old_v:
+                changed = True
+                notes.append(f'"{item_id.split("@", 1)[0]}" atualizado: v{old_v} → v{new_v}.')
+
+    if changed:
+        invalidate_org_registry_cache()
+    return True, notes
+
+
 async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryOverviewOut:
     """Agrega plugins, skills e marketplaces da organização (claude.ai synced e usuário)."""
     use_org_registry = database.get_use_org_registry()
@@ -1733,7 +1854,9 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
         except Exception:
             pass
 
-    cli_meta = await _fetch_org_cli_metadata(force_refresh=force_refresh)
+    # A reconciliação já consulta o CLI sem cache; não precisa repetir em seguida.
+    reconciled, sync_notes = await reconcile_org_plugins(force=force_refresh)
+    cli_meta = await _fetch_org_cli_metadata(force_refresh=force_refresh and not reconciled)
     cli_installed_raw: list[dict[str, Any]] = cli_meta["installed"]
     cli_available_raw: list[dict[str, Any]] = cli_meta["available"]
     cli_mp_json: list[dict[str, Any]] = cli_meta["marketplaces_json"]
@@ -1863,6 +1986,17 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
                     if isinstance(nd, dict)
                 ) or any("not loaded" in str(n).lower() or "precedence" in str(n).lower() for n in notes)
 
+                shadowed_by: str | None = None
+                active_version: str | None = None
+                if is_shadowed:
+                    for nd in note_details:
+                        related = str(nd.get("related") or "").strip() if isinstance(nd, dict) else ""
+                        if related:
+                            shadowed_by = related
+                            active_item = cli_installed_by_id.get(related) or {}
+                            active_version = str(active_item.get("version") or "").strip() or None
+                            break
+
                 pref = str(entry.get("installationPreference") or "").strip() or None
                 if is_shadowed:
                     status: Literal["installed", "available", "shadowed"] = "shadowed"
@@ -1900,6 +2034,8 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
                         install_path=str(resolved_path) if resolved_path else None,
                         marketplace_name=origin or None,
                         updated_at=entry.get("updatedAt"),
+                        shadowed_by=shadowed_by,
+                        active_version=active_version,
                     )
                 )
 
@@ -2069,6 +2205,7 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
         plugins=plugins,
         skills=skills,
         marketplaces=marketplaces,
+        sync_notes=sync_notes,
     )
 
 
@@ -2129,6 +2266,16 @@ async def install_org_plugin(plugin_spec: str) -> OrgRegistryActionResponse:
         raise HTTPException(
             status_code=400,
             detail=f"Especificação de plugin inválida: '{plugin_spec}'.",
+        )
+
+    plugin_name = clean_spec.split("@", 1)[0]
+    if plugin_name in _synced_plugin_names():
+        return OrgRegistryActionResponse(
+            ok=False,
+            message=(
+                f'"{plugin_name}" já vem instalado pela organização e se atualiza sozinho. '
+                "Uma segunda cópia ficaria na frente da versão da org."
+            ),
         )
 
     cli_path = _resolve_cli_path()

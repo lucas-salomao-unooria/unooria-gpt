@@ -413,6 +413,8 @@ export interface OrgPluginOut {
   install_path?: string | null;
   marketplace_name?: string | null;
   updated_at?: string | null;
+  shadowed_by?: string | null;
+  active_version?: string | null;
 }
 
 export interface OrgSkillOut {
@@ -440,6 +442,7 @@ export interface OrgRegistryOverviewOut {
   plugins: OrgPluginOut[];
   skills: OrgSkillOut[];
   marketplaces: OrgMarketplaceOut[];
+  sync_notes?: string[];
 }
 
 export interface OrgRegistryActionResponse {

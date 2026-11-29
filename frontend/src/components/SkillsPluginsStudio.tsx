@@ -1559,6 +1559,15 @@ export function SkillsPluginsStudio({
                 </div>
               </div>
 
+              {/* O que a atualização automática dos plugins da org fez */}
+              {orgRegistry?.sync_notes && orgRegistry.sync_notes.length > 0 && (
+                <div className="rounded-2xl px-4 py-3 text-xs font-medium bg-[var(--success-soft)] text-[var(--success)] space-y-0.5">
+                  {orgRegistry.sync_notes.map((note) => (
+                    <p key={note}>{note}</p>
+                  ))}
+                </div>
+              )}
+
               {/* Banner de Feedback */}
               {orgBanner && (
                 <div
@@ -1682,7 +1691,22 @@ export function SkillsPluginsStudio({
                                   <span className="lg:hidden font-sans font-semibold text-[var(--text-primary)] mr-1">
                                     Versão:
                                   </span>
-                                  v{plugin.version || "1.0.0"}
+                                  {plugin.status === "shadowed" &&
+                                  plugin.active_version ? (
+                                    <span className="inline-flex flex-col leading-tight">
+                                      <span title="Versão que está carregada nas conversas">
+                                        ativa v{plugin.active_version}
+                                      </span>
+                                      <span
+                                        className="text-[10px] opacity-70"
+                                        title="Versão publicada pela organização"
+                                      >
+                                        org v{plugin.version || "—"}
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <>v{plugin.version || "1.0.0"}</>
+                                  )}
                                 </div>
 
                                 <div className="lg:col-span-2 flex flex-wrap gap-1">
@@ -1705,6 +1729,19 @@ export function SkillsPluginsStudio({
                                 <div className="lg:col-span-1">
                                   <span
                                     className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-semibold whitespace-nowrap ${statusBadge.className}`}
+                                    title={
+                                      plugin.status === "shadowed"
+                                        ? `A versão da organização não está carregada: ${
+                                            plugin.shadowed_by
+                                              ? `"${plugin.shadowed_by}"${
+                                                  plugin.active_version
+                                                    ? ` (v${plugin.active_version})`
+                                                    : ""
+                                                }`
+                                              : "outra cópia com o mesmo nome"
+                                          } está na frente.`
+                                        : undefined
+                                    }
                                   >
                                     {statusBadge.label}
                                   </span>

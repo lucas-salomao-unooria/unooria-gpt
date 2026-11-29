@@ -507,6 +507,10 @@ class OrgPluginOut(BaseModel):
     install_path: str | None = None
     marketplace_name: str | None = None
     updated_at: str | None = None
+    # Quando ``status == "shadowed"``: a cópia que está carregada no lugar desta
+    # (id ``nome@marketplace``) e a versão dela.
+    shadowed_by: str | None = None
+    active_version: str | None = None
 
 
 class OrgSkillOut(BaseModel):
@@ -534,6 +538,8 @@ class OrgRegistryOverviewOut(BaseModel):
     plugins: list[OrgPluginOut] = Field(default_factory=list)
     skills: list[OrgSkillOut] = Field(default_factory=list)
     marketplaces: list[OrgMarketplaceOut] = Field(default_factory=list)
+    # O que a atualização automática dos plugins da org fez nesta chamada.
+    sync_notes: list[str] = Field(default_factory=list)
 
 
 class OrgRegistrySettingsRequest(BaseModel):

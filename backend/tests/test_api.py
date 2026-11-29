@@ -3216,9 +3216,149 @@ def test_plugin_instalado_da_org_aparece_com_skills(client, monkeypatch, tmp_pat
     monkeypatch.setattr(registry_service, "_synced_skills_dir", lambda: tmp_path / "nada")
     monkeypatch.setattr(registry_service, "_user_skills_dir", lambda: tmp_path / "nada")
 
+    async def no_reconcile(force: bool = False):
+        return False, []
+
+    monkeypatch.setattr(registry_service, "reconcile_org_plugins", no_reconcile)
+
     overview = asyncio.run(registry_service.get_org_registry_overview())
     plugin = next(p for p in overview.plugins if p.name == "meu-plugin")
     assert plugin.status == "installed"
     assert plugin.enabled is True
     assert plugin.description == "Plugin da org"
     assert sorted(plugin.skills_included) == ["skill-a", "skill-b"]
+
+
+def _org_reconcile_env(monkeypatch, tmp_path, installed: list[dict]):
+    """CLI falso para a atualização automática dos plugins da org.
+
+    ``installed`` é a saída de ``plugin list --json``; ``plugin update`` troca a
+    versão de ``outro@claudeai-mp-b`` para 0002, como faria o CLI de verdade.
+    """
+    import json as _json
+    import subprocess as _subprocess
+
+    from app.services import registry_service
+
+    bucket = tmp_path / "synced" / "bucket-1"
+    bucket.mkdir(parents=True)
+    (bucket / "manifest.json").write_text(
+        _json.dumps({"plugins": [{
+            "name": "produto-missao", "version": "0008",
+            "marketplaceName": "org/plugin-produto-missao",
+            "installationPreference": "auto_install",
+        }]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(registry_service, "_synced_plugins_dir", lambda: tmp_path / "synced")
+    monkeypatch.setattr(registry_service, "_synced_skills_dir", lambda: tmp_path / "nada")
+    monkeypatch.setattr(registry_service, "_user_skills_dir", lambda: tmp_path / "nada")
+    monkeypatch.setattr(registry_service, "_resolve_cli_path", lambda: "claude")
+    registry_service._ORG_RECONCILE_STATE["last_run"] = 0.0
+    registry_service.invalidate_org_registry_cache()
+
+    state = {"installed": [dict(i) for i in installed]}
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        args = cmd[1:]
+        calls.append(args)
+        out = b""
+        if args == ["plugin", "list", "--json"]:
+            out = _json.dumps(state["installed"]).encode()
+        elif args == ["plugin", "list", "--available", "--json"]:
+            out = b'{"installed": [], "available": []}'
+        elif args == ["plugin", "marketplace", "list", "--json"]:
+            out = b"[]"
+        elif args[:2] == ["plugin", "uninstall"]:
+            state["installed"] = [i for i in state["installed"] if i["id"] != args[2]]
+            # Sem a cópia do usuário, a da org deixa de estar sobreposta.
+            for i in state["installed"]:
+                i.pop("noteDetails", None)
+        elif args[:2] == ["plugin", "update"]:
+            for i in state["installed"]:
+                if i["id"] == args[2] == "outro@claudeai-mp-b":
+                    i["version"] = "0002"
+        return _subprocess.CompletedProcess(cmd, 0, out, b"")
+
+    monkeypatch.setattr(registry_service.subprocess, "run", fake_run)
+    return registry_service, calls
+
+
+def test_org_plugins_reconcile_remove_copia_duplicada_e_atualiza(client, monkeypatch, tmp_path):
+    """Cópia instalada pelo usuário de plugin que a org já entrega é removida;
+    plugin de marketplace da org sem cópia synced é atualizado; o resto fica."""
+    import asyncio
+
+    registry_service, calls = _org_reconcile_env(monkeypatch, tmp_path, [
+        {"id": "produto-missao@synced", "version": "0008", "scope": "synced",
+         "noteDetails": [{"type": "synced-plugin-shadowed",
+                          "related": "produto-missao@claudeai-mp-a"}]},
+        {"id": "produto-missao@claudeai-mp-a", "version": "0008", "scope": "user"},
+        {"id": "outro@claudeai-mp-b", "version": "0001", "scope": "user"},
+        {"id": "figma@claude-plugins-official", "version": "1.0.0", "scope": "user"},
+    ])
+
+    overview = asyncio.run(registry_service.get_org_registry_overview(force_refresh=True))
+
+    assert ["plugin", "uninstall", "produto-missao@claudeai-mp-a", "--scope", "user"] in calls
+    assert ["plugin", "marketplace", "update", "claudeai-mp-b"] in calls
+    assert ["plugin", "update", "outro@claudeai-mp-b", "--scope", "user", "--yes"] in calls
+    # Plugin de marketplace público não é tocado.
+    assert not any("figma@claude-plugins-official" in c for c in calls)
+    assert not any(c[:3] == ["plugin", "marketplace", "update"] and c[3] == "claudeai-mp-a"
+                   for c in calls if len(c) > 3)
+
+    produto = next(p for p in overview.plugins if p.name == "produto-missao")
+    assert produto.status == "installed"
+    assert len(overview.sync_notes) == 2
+    assert any("produto-missao" in n and "duplicada" in n for n in overview.sync_notes)
+    assert any("v0001 → v0002" in n for n in overview.sync_notes)
+
+
+def test_org_plugins_reconcile_respeita_intervalo(client, monkeypatch, tmp_path):
+    """Sem clicar em Atualizar, a atualização automática roda no máximo a cada 30 min."""
+    import asyncio
+
+    registry_service, calls = _org_reconcile_env(monkeypatch, tmp_path, [
+        {"id": "outro@claudeai-mp-b", "version": "0001", "scope": "user"},
+    ])
+
+    asyncio.run(registry_service.get_org_registry_overview())
+    first = [c for c in calls if c[:2] == ["plugin", "update"]]
+    assert len(first) == 1
+
+    asyncio.run(registry_service.get_org_registry_overview())
+    assert len([c for c in calls if c[:2] == ["plugin", "update"]]) == 1
+
+    asyncio.run(registry_service.get_org_registry_overview(force_refresh=True))
+    assert len([c for c in calls if c[:2] == ["plugin", "update"]]) == 2
+
+
+def test_org_plugin_sobreposto_mostra_versao_ativa(client, monkeypatch, tmp_path):
+    """Selo Sobreposto informa qual cópia está na frente e a versão dela."""
+    import asyncio
+
+    registry_service, _ = _org_reconcile_env(monkeypatch, tmp_path, [
+        {"id": "produto-missao@synced", "version": "0008", "scope": "synced",
+         "noteDetails": [{"type": "synced-plugin-shadowed",
+                          "related": "produto-missao@claude-plugins-official"}]},
+        {"id": "produto-missao@claude-plugins-official", "version": "0003", "scope": "user"},
+    ])
+
+    overview = asyncio.run(registry_service.get_org_registry_overview(force_refresh=True))
+    produto = next(p for p in overview.plugins if p.name == "produto-missao")
+    assert produto.status == "shadowed"
+    assert produto.shadowed_by == "produto-missao@claude-plugins-official"
+    assert produto.active_version == "0003"
+    assert overview.sync_notes == []
+
+
+def test_install_org_plugin_recusa_duplicata_do_synced(client, monkeypatch, tmp_path):
+    import asyncio
+
+    registry_service, calls = _org_reconcile_env(monkeypatch, tmp_path, [])
+    res = asyncio.run(registry_service.install_org_plugin("produto-missao@claudeai-mp-a"))
+    assert res.ok is False
+    assert "já vem instalado pela organização" in res.message
+    assert not any(c[:2] == ["plugin", "install"] for c in calls)
