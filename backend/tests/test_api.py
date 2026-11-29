@@ -3562,3 +3562,65 @@ def test_multiple_organizations_invites_visibility_and_org_mcps(client: TestClie
     assert database.get_org_user(joao["id"]) is not None
     maria_emails = {u["email"] for u in client.get("/api/organization", headers=as_maria).json()["users"]}
     assert maria_emails == {"maria@x.com"}
+
+
+def test_plugin_synced_usa_geracao_do_manifest(client, monkeypatch, tmp_path):
+    """Com gerações antigas sobrando, vale a que o manifest aponta (versão e skills)."""
+    import asyncio
+    import json as _json
+
+    registry_service, _ = _org_reconcile_env(monkeypatch, tmp_path, [])
+    bucket = tmp_path / "synced" / "bucket-1"
+    (bucket / "manifest.json").write_text(
+        _json.dumps({"plugins": [{
+            "name": "produto-missao", "version": "0009", "generation": 10,
+            "marketplaceName": "org/plugin-produto-missao",
+            "installationPreference": "auto_install",
+        }]}),
+        encoding="utf-8",
+    )
+    for folder, version, skills in (
+        ("produto-missao", "0.7.0", ["avaliacao-inicial"]),
+        ("produto-missao~g9", "0.7.5", ["avaliacao-inicial"]),
+        ("produto-missao~g10", "0.8.0", ["avaliacao-inicial", "gerar-ideias"]),
+    ):
+        d = bucket / folder
+        (d / ".claude-plugin").mkdir(parents=True)
+        (d / ".claude-plugin" / "plugin.json").write_text(
+            _json.dumps({"name": "produto-missao", "version": version}), encoding="utf-8"
+        )
+        for sk in skills:
+            (d / "skills" / sk).mkdir(parents=True)
+            (d / "skills" / sk / "SKILL.md").write_text("---\nname: x\n---\n", encoding="utf-8")
+
+    async def fake_meta(force_refresh: bool = False):
+        return {
+            "installed": [{
+                "id": "produto-missao@synced", "version": "0.7.0", "scope": "synced",
+                "installPath": str(bucket / "produto-missao"),
+            }],
+            "available": [], "marketplaces_json": [], "marketplaces_text": "",
+        }
+
+    async def no_reconcile(force: bool = False):
+        return False, []
+
+    monkeypatch.setattr(registry_service, "_fetch_org_cli_metadata", fake_meta)
+    monkeypatch.setattr(registry_service, "reconcile_org_plugins", no_reconcile)
+
+    overview = asyncio.run(registry_service.get_org_registry_overview())
+    produto = next(p for p in overview.plugins if p.name == "produto-missao")
+    assert produto.version == "0.8.0"
+    assert produto.skills_included == ["avaliacao-inicial", "gerar-ideias"]
+    assert produto.install_path.endswith("produto-missao~g10")
+
+    # Sem a geração do manifest em disco, a mais nova numericamente (g10 > g9).
+    (bucket / "manifest.json").write_text(
+        _json.dumps({"plugins": [{"name": "produto-missao", "version": "0009"}]}), encoding="utf-8"
+    )
+    import shutil as _shutil
+    _shutil.rmtree(bucket / "produto-missao")
+    overview = asyncio.run(registry_service.get_org_registry_overview())
+    produto = next(p for p in overview.plugins if p.name == "produto-missao")
+    assert produto.install_path.endswith("produto-missao~g10")
+

@@ -1695,11 +1695,28 @@ def _resolve_synced_plugin_dir(bucket: Path, name: str, generation: Any) -> Path
     plain = bucket / name
     if plain.is_dir():
         return plain
+
+    def _gen_number(path: Path) -> int:
+        suffix = path.name.rsplit("~g", 1)[-1]
+        return int(suffix) if suffix.isdigit() else -1
+
     gen_matches = sorted(
         (p for p in bucket.glob(f"{name}~g*") if p.is_dir()),
+        key=_gen_number,
         reverse=True,
     )
     return gen_matches[0] if gen_matches else None
+
+
+def _plugin_manifest_version(plugin_dir: Path | None) -> str:
+    """Versão declarada em ``.claude-plugin/plugin.json`` (ex.: ``0.8.0``)."""
+    if plugin_dir is None:
+        return ""
+    try:
+        data = json.loads((plugin_dir / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    return str(data.get("version") or "").strip() if isinstance(data, dict) else ""
 
 
 def _dir_has_scripts(base_dir: Path) -> bool:
@@ -2007,11 +2024,13 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
 
                 local_dir = _resolve_synced_plugin_dir(bucket, p_name, entry.get("generation"))
                 cli_install_path = str(cli_item.get("installPath") or "").strip() if cli_item else ""
+                # A geração que o manifest aponta é a vigente; o CLI pode ainda
+                # informar a pasta de uma geração antiga que não foi limpa.
                 resolved_path: Path | None = None
-                if cli_install_path and Path(cli_install_path).is_dir():
-                    resolved_path = Path(cli_install_path)
-                elif local_dir is not None and local_dir.is_dir():
+                if local_dir is not None and local_dir.is_dir():
                     resolved_path = local_dir
+                elif cli_install_path and Path(cli_install_path).is_dir():
+                    resolved_path = Path(cli_install_path)
 
                 notes = cli_item.get("notes") if cli_item and isinstance(cli_item.get("notes"), list) else []
                 note_details = (
@@ -2048,9 +2067,9 @@ async def get_org_registry_overview(force_refresh: bool = False) -> OrgRegistryO
 
                 cli_version = str(cli_item.get("version") or "").strip() if cli_item else ""
                 version = (
-                    cli_version
-                    if cli_version and cli_version.lower() != "unknown"
-                    else str(entry.get("version") or "").strip()
+                    _plugin_manifest_version(resolved_path)
+                    or (cli_version if cli_version.lower() != "unknown" else "")
+                    or str(entry.get("version") or "").strip()
                 )
                 origin = str(entry.get("marketplaceName") or "").strip()
                 enabled = bool(cli_item.get("enabled", True)) if cli_item else (status == "installed")
