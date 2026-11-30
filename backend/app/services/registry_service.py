@@ -1780,7 +1780,7 @@ def _org_sync_lock() -> asyncio.Lock:
 
 
 _ORG_SYNC_PROMPT = "Responda apenas: ok"
-_ORG_SYNC_TIMEOUT_SECONDS = 150.0
+_ORG_SYNC_TIMEOUT_SECONDS = 270.0
 
 
 def _run_org_sync_session() -> subprocess.CompletedProcess[bytes]:
@@ -1801,7 +1801,7 @@ def _run_org_sync_session() -> subprocess.CompletedProcess[bytes]:
             capture_output=True,
             timeout=_ORG_SYNC_TIMEOUT_SECONDS,
             cwd=cwd,
-            env=config.build_org_sync_session_env(),
+            env=config.build_org_sync_session_env(forced=True),
         )
 
 

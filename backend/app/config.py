@@ -74,72 +74,35 @@ def current_claude_config_dir() -> Path | None:
         return None
     cfg = base / "config"
     cfg.mkdir(parents=True, exist_ok=True)
-    ensure_local_synced_dirs(cfg, current_credentials_key())
+    ensure_real_synced_dirs(cfg)
     return cfg
 
 
-# --- Plugins e skills sincronizados da org em disco local ---
-# No Cloud Run a pasta de cada usuário fica no bucket (Cloud Storage FUSE). O sync
-# da org com o claude.ai grava centenas de arquivos pequenos em ``.staging`` e
-# depois troca de pasta; no bucket isso esbarra em 429/503 e em operações que o
-# FUSE não suporta, e o download nunca termina (a versão nova não entra). Por
-# isso ``plugins/synced`` e ``skills/synced`` viram links para uma pasta local da
-# instância: é só cache (o CLI baixa de novo numa instância nova), enquanto
-# credenciais, configurações e plugins instalados pela pessoa seguem no bucket.
+# --- Pastas sincronizadas da org: sempre pastas reais ---
+# O CLI recusa sincronizar (``plugins_sync_root_refused``) quando ``plugins/synced``
+# ou ``skills/synced`` resolvem para fora do ``CLAUDE_CONFIG_DIR``. Uma versão
+# anterior trocou essas pastas por links para o disco local da instância; aqui
+# os links são desfeitos para o sync voltar a funcionar.
 _SYNCED_SUBDIRS = (("plugins", "synced"), ("skills", "synced"))
-_LOCAL_SYNCED_READY: set[tuple[str, str]] = set()
+_REAL_SYNCED_CHECKED: set[str] = set()
 
 
-def local_synced_root() -> Path | None:
-    """Raiz local das pastas sincronizadas, ou ``None`` se desligado (``CLAUDE_SYNCED_LOCAL_ROOT=off``)."""
-    raw = os.getenv("CLAUDE_SYNCED_LOCAL_ROOT", "").strip()
-    if raw.lower() in {"off", "false", "0", "no"}:
-        return None
-    if raw:
-        return Path(raw)
-    import tempfile
-
-    return Path(tempfile.gettempdir()) / "claude-synced"
-
-
-def ensure_local_synced_dirs(cfg: Path, key: str) -> None:
-    """Garante ``cfg/plugins/synced`` e ``cfg/skills/synced`` como links para o disco local.
-
-    Idempotente e barato depois da primeira chamada por processo. Uma pasta real
-    deixada por versões anteriores é apagada (é só cache do claude.ai). Falhas
-    não impedem a sessão: o CLI continua usando a pasta que existir.
-    """
-    root = local_synced_root()
-    if root is None:
+def ensure_real_synced_dirs(cfg: Path) -> None:
+    """Troca ``cfg/plugins/synced`` e ``cfg/skills/synced`` de volta para pastas reais, se forem links."""
+    if str(cfg) in _REAL_SYNCED_CHECKED:
         return
     import logging
 
     for parent_name, name in _SYNCED_SUBDIRS:
         link = cfg / parent_name / name
-        target = root / key / f"{parent_name}-{name}"
-        marker = (str(link), str(target))
-        if marker in _LOCAL_SYNCED_READY and target.is_dir():
-            continue
         try:
-            target.mkdir(parents=True, exist_ok=True)
-            link.parent.mkdir(parents=True, exist_ok=True)
             if link.is_symlink():
-                if Path(os.readlink(link)) != target:
-                    link.unlink()
-                    link.symlink_to(target, target_is_directory=True)
-            else:
-                if link.is_dir():
-                    shutil.rmtree(link, ignore_errors=True)
-                elif link.exists():
-                    link.unlink()
-                if link.exists() and not link.is_symlink():
-                    raise OSError(f"não foi possível liberar {link}")
-                link.symlink_to(target, target_is_directory=True)
-            _LOCAL_SYNCED_READY.add(marker)
+                link.unlink()
+                link.mkdir(parents=True, exist_ok=True)
         except Exception as exc:  # pragma: no cover - depende do sistema de arquivos
-            logging.getLogger(__name__).warning(
-                "Pasta sincronizada local indisponível (%s): %s", link, exc
-            )
+            logging.getLogger(__name__).warning("Não deu para restaurar %s: %s", link, exc)
+            return
+    _REAL_SYNCED_CHECKED.add(str(cfg))
 
 
 def _subscription_token_path() -> Path:
@@ -202,11 +165,21 @@ ORG_SYNC_WAIT_ENV = {
     "CLAUDE_CODE_SYNC_SKILLS_WAIT_TIMEOUT_MS": "15000",
 }
 
+# Sync forçado pelo "Atualizar": ninguém está esperando uma resposta do agente,
+# então dá tempo para o download terminar. No bucket (Cloud Storage FUSE) cada
+# arquivo é um objeto e uma versão nova inteira leva bem mais que 30 s.
+ORG_FORCED_SYNC_WAIT_ENV = {
+    "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1",
+    "CLAUDE_CODE_SYNC_PLUGINS_INSTALL_TIMEOUT_MS": "180000",
+    "CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS": "180000",
+    "CLAUDE_CODE_SYNC_SKILLS_WAIT_TIMEOUT_MS": "60000",
+}
 
-def build_org_sync_session_env() -> dict[str, str]:
+
+def build_org_sync_session_env(forced: bool = False) -> dict[str, str]:
     """Ambiente sanitizado de uma sessão que deve começar com os plugins da org em dia."""
     env = build_sanitized_subprocess_env()
-    for key, value in ORG_SYNC_WAIT_ENV.items():
+    for key, value in (ORG_FORCED_SYNC_WAIT_ENV if forced else ORG_SYNC_WAIT_ENV).items():
         env.setdefault(key, value)
     return env
 
