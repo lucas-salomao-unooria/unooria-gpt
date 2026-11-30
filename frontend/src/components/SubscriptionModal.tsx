@@ -460,7 +460,7 @@ export function SubscriptionModal({
                   type="button"
                   onClick={() => void handleSubmitCode()}
                   disabled={submittingCode || !loginCode.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] px-4 py-2 text-xs font-semibold text-white dark:text-[var(--brand-navy)] transition-colors disabled:opacity-50"
                 >
                   {submittingCode && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   Concluir

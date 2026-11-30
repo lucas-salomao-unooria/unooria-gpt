@@ -1,5 +1,10 @@
 @import "tailwindcss";
 
+/* O tema é controlado pela classe .dark no <html> (ThemeProvider), não pelo tema do sistema.
+   Sem isto, o `dark:` do Tailwind segue o prefers-color-scheme e aplica cores do modo escuro
+   no app claro (ex.: texto navy em cima do botão de destaque). */
+@custom-variant dark (&:where(.dark, .dark *));
+
 /* Paleta Blunooria: #0e1039 (navy) • #8b85ac (lavanda) • #7fa5e2 (azul) • #000000 • #ffffff */
 :root {
   --brand-navy: #0e1039;

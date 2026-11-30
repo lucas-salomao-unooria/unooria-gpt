@@ -88,7 +88,7 @@ export default function AuthCallbackPage() {
 
             <Link
               href="/login"
-              className="inline-flex items-center justify-center gap-2 w-full h-11 rounded-2xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-semibold transition-colors"
+              className="inline-flex items-center justify-center gap-2 w-full h-11 rounded-2xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[var(--brand-navy)] text-sm font-semibold transition-colors"
             >
               <ArrowLeft className="w-4 h-4" />
               <span>Voltar para o login</span>
