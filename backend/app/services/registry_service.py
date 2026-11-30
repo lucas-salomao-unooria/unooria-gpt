@@ -1779,6 +1779,29 @@ def _org_sync_lock() -> asyncio.Lock:
     return lock
 
 
+_ORG_SYNC_LOG_MARKERS = ("plugins_sync", "skills_sync", "plugin install", "Sync completed", "timed out")
+
+
+def _log_org_sync_result(res: subprocess.CompletedProcess[bytes], elapsed: float) -> None:
+    """Registra como terminou o sync forçado, com os eventos de sync do ``--debug`` do CLI."""
+    output = (res.stderr or b"").decode("utf-8", errors="replace") + "\n" + (
+        res.stdout or b""
+    ).decode("utf-8", errors="replace")
+    events = [
+        line.strip()[:300]
+        for line in output.splitlines()
+        if any(marker in line for marker in _ORG_SYNC_LOG_MARKERS)
+    ]
+    # WARNING: o nível INFO do app não chega aos logs do Cloud Run.
+    logger.warning(
+        "Sync da org: código %s em %.1fs; eventos (%d): %s",
+        res.returncode,
+        elapsed,
+        len(events),
+        " | ".join(events[-40:]) or output.strip()[-800:],
+    )
+
+
 _ORG_SYNC_PROMPT = "Responda apenas: ok"
 _ORG_SYNC_TIMEOUT_SECONDS = 270.0
 
@@ -1797,7 +1820,7 @@ def _run_org_sync_session() -> subprocess.CompletedProcess[bytes]:
         raise FileNotFoundError("Claude CLI não disponível")
     with tempfile.TemporaryDirectory(prefix="org-sync-") as cwd:
         return subprocess.run(
-            [cli_path, "-p", _ORG_SYNC_PROMPT, "--model", "haiku", "--max-turns", "1"],
+            [cli_path, "-p", _ORG_SYNC_PROMPT, "--model", "haiku", "--max-turns", "1", "--debug"],
             capture_output=True,
             timeout=_ORG_SYNC_TIMEOUT_SECONDS,
             cwd=cwd,
@@ -1978,14 +2001,10 @@ async def reconcile_org_plugins(force: bool = False) -> tuple[bool, list[str]]:
                 pass
         else:
             async with lock:
+                started = time.monotonic()
                 try:
                     res = await asyncio.to_thread(_run_org_sync_session)
-                    if res.returncode != 0:
-                        logger.warning(
-                            "Sync da org terminou com código %s: %s",
-                            res.returncode,
-                            res.stderr.decode("utf-8", errors="replace").strip()[:500],
-                        )
+                    _log_org_sync_result(res, time.monotonic() - started)
                 except Exception as exc:
                     logger.warning("Falha ao forçar o sync da org: %s", exc)
 
