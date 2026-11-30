@@ -1767,6 +1767,18 @@ def _is_org_hosted_marketplace(mp_name: str) -> bool:
     return mp_name.startswith("claudeai-")
 
 
+_ORG_SYNC_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _org_sync_lock() -> asyncio.Lock:
+    """Lock do sync forçado da org, um por pessoa (chave de credenciais)."""
+    key = config.current_credentials_key()
+    lock = _ORG_SYNC_LOCKS.get(key)
+    if lock is None:
+        lock = _ORG_SYNC_LOCKS[key] = asyncio.Lock()
+    return lock
+
+
 _ORG_SYNC_PROMPT = "Responda apenas: ok"
 _ORG_SYNC_TIMEOUT_SECONDS = 150.0
 
@@ -1957,17 +1969,25 @@ async def reconcile_org_plugins(force: bool = False) -> tuple[bool, list[str]]:
 
     # Atualizar pedido pela pessoa: força o sync com o claude.ai antes de ler o
     # estado, senão uma versão publicada agora só chega na próxima conversa.
+    # Um sync por pessoa de cada vez: dois disputando o mesmo ``.staging`` se
+    # atrapalham; quem chega depois espera o que está rodando e usa o resultado.
     if force:
-        try:
-            res = await asyncio.to_thread(_run_org_sync_session)
-            if res.returncode != 0:
-                logger.warning(
-                    "Sync da org terminou com código %s: %s",
-                    res.returncode,
-                    res.stderr.decode("utf-8", errors="replace").strip()[:500],
-                )
-        except Exception as exc:
-            logger.warning("Falha ao forçar o sync da org: %s", exc)
+        lock = _org_sync_lock()
+        if lock.locked():
+            async with lock:
+                pass
+        else:
+            async with lock:
+                try:
+                    res = await asyncio.to_thread(_run_org_sync_session)
+                    if res.returncode != 0:
+                        logger.warning(
+                            "Sync da org terminou com código %s: %s",
+                            res.returncode,
+                            res.stderr.decode("utf-8", errors="replace").strip()[:500],
+                        )
+                except Exception as exc:
+                    logger.warning("Falha ao forçar o sync da org: %s", exc)
 
     meta = await _fetch_org_cli_metadata(force_refresh=True)
     synced_names = _synced_plugin_names()

@@ -188,3 +188,52 @@ def test_uma_pessoa_por_vez_na_conversa(monkeypatch, tmp_path):
     # Trava vencida (instância morreu) é retomada por outra pessoa.
     database.renew_conversation_lock("conv-1", "t-b", -1)
     assert database.try_lock_conversation("conv-1", "t-c", "user-c", 120) == (True, None)
+
+
+def test_pastas_sincronizadas_ficam_no_disco_local(monkeypatch, tmp_path):
+    """``plugins/synced`` e ``skills/synced`` viram links para a pasta local da instância."""
+    monkeypatch.setenv("CLAUDE_CREDENTIALS_PER_USER", "true")
+    monkeypatch.setattr(config, "CLAUDE_USERS_DIR", tmp_path / "claude-users")
+    local_root = tmp_path / "local"
+    monkeypatch.setenv("CLAUDE_SYNCED_LOCAL_ROOT", str(local_root))
+
+    # Pasta real deixada por uma versão anterior (no bucket): vira link.
+    antigo = tmp_path / "claude-users" / "user-a" / "config" / "plugins" / "synced" / "org" / ".staging"
+    antigo.mkdir(parents=True)
+    (antigo / "parcial.md").write_text("x", encoding="utf-8")
+
+    tok = config.CURRENT_USER_ID.set("user-a")
+    try:
+        cfg = config.current_claude_config_dir()
+        assert cfg is not None
+        for parent, alvo in (("plugins", "plugins-synced"), ("skills", "skills-synced")):
+            link = cfg / parent / "synced"
+            assert link.is_symlink()
+            assert link.resolve() == (local_root / "user-a" / alvo).resolve()
+        assert not (cfg / "plugins" / "synced" / "org").exists()
+
+        (cfg / "plugins" / "synced" / "manifest.json").write_text("{}", encoding="utf-8")
+        assert (local_root / "user-a" / "plugins-synced" / "manifest.json").is_file()
+
+        # Instância nova: a pasta local some, o link continua e ela é recriada.
+        import shutil
+
+        shutil.rmtree(local_root)
+        config.current_claude_config_dir()
+        assert (local_root / "user-a" / "plugins-synced").is_dir()
+    finally:
+        config.CURRENT_USER_ID.reset(tok)
+
+
+def test_pastas_sincronizadas_locais_desligaveis(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CREDENTIALS_PER_USER", "true")
+    monkeypatch.setattr(config, "CLAUDE_USERS_DIR", tmp_path / "claude-users")
+    monkeypatch.setenv("CLAUDE_SYNCED_LOCAL_ROOT", "off")
+
+    tok = config.CURRENT_USER_ID.set("user-b")
+    try:
+        cfg = config.current_claude_config_dir()
+        assert cfg is not None
+        assert not (cfg / "plugins" / "synced").is_symlink()
+    finally:
+        config.CURRENT_USER_ID.reset(tok)

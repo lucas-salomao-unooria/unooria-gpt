@@ -74,7 +74,72 @@ def current_claude_config_dir() -> Path | None:
         return None
     cfg = base / "config"
     cfg.mkdir(parents=True, exist_ok=True)
+    ensure_local_synced_dirs(cfg, current_credentials_key())
     return cfg
+
+
+# --- Plugins e skills sincronizados da org em disco local ---
+# No Cloud Run a pasta de cada usuário fica no bucket (Cloud Storage FUSE). O sync
+# da org com o claude.ai grava centenas de arquivos pequenos em ``.staging`` e
+# depois troca de pasta; no bucket isso esbarra em 429/503 e em operações que o
+# FUSE não suporta, e o download nunca termina (a versão nova não entra). Por
+# isso ``plugins/synced`` e ``skills/synced`` viram links para uma pasta local da
+# instância: é só cache (o CLI baixa de novo numa instância nova), enquanto
+# credenciais, configurações e plugins instalados pela pessoa seguem no bucket.
+_SYNCED_SUBDIRS = (("plugins", "synced"), ("skills", "synced"))
+_LOCAL_SYNCED_READY: set[tuple[str, str]] = set()
+
+
+def local_synced_root() -> Path | None:
+    """Raiz local das pastas sincronizadas, ou ``None`` se desligado (``CLAUDE_SYNCED_LOCAL_ROOT=off``)."""
+    raw = os.getenv("CLAUDE_SYNCED_LOCAL_ROOT", "").strip()
+    if raw.lower() in {"off", "false", "0", "no"}:
+        return None
+    if raw:
+        return Path(raw)
+    import tempfile
+
+    return Path(tempfile.gettempdir()) / "claude-synced"
+
+
+def ensure_local_synced_dirs(cfg: Path, key: str) -> None:
+    """Garante ``cfg/plugins/synced`` e ``cfg/skills/synced`` como links para o disco local.
+
+    Idempotente e barato depois da primeira chamada por processo. Uma pasta real
+    deixada por versões anteriores é apagada (é só cache do claude.ai). Falhas
+    não impedem a sessão: o CLI continua usando a pasta que existir.
+    """
+    root = local_synced_root()
+    if root is None:
+        return
+    import logging
+
+    for parent_name, name in _SYNCED_SUBDIRS:
+        link = cfg / parent_name / name
+        target = root / key / f"{parent_name}-{name}"
+        marker = (str(link), str(target))
+        if marker in _LOCAL_SYNCED_READY and target.is_dir():
+            continue
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if link.is_symlink():
+                if Path(os.readlink(link)) != target:
+                    link.unlink()
+                    link.symlink_to(target, target_is_directory=True)
+            else:
+                if link.is_dir():
+                    shutil.rmtree(link, ignore_errors=True)
+                elif link.exists():
+                    link.unlink()
+                if link.exists() and not link.is_symlink():
+                    raise OSError(f"não foi possível liberar {link}")
+                link.symlink_to(target, target_is_directory=True)
+            _LOCAL_SYNCED_READY.add(marker)
+        except Exception as exc:  # pragma: no cover - depende do sistema de arquivos
+            logging.getLogger(__name__).warning(
+                "Pasta sincronizada local indisponível (%s): %s", link, exc
+            )
 
 
 def _subscription_token_path() -> Path:
