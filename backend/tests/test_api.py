@@ -3700,10 +3700,17 @@ def test_sessoes_esperam_o_sync_da_org(client, monkeypatch):
 
     env = _config.build_org_sync_session_env()
     assert env["CLAUDE_CODE_SYNC_PLUGIN_INSTALL"] == "1"
+    # Sem estas o modo headless só sincroniza se a flag da conta vier ligada.
+    assert env["CLAUDE_CODE_SYNC_PLUGINS"] == "1"
+    assert env["CLAUDE_CODE_SYNC_SKILLS"] == "1"
+    forced = _config.build_org_sync_session_env(forced=True)
+    assert forced["CLAUDE_CODE_SYNC_PLUGINS"] == "1"
+    assert int(forced["CLAUDE_CODE_SYNC_PLUGINS_INSTALL_TIMEOUT_MS"]) > 30000
 
     monkeypatch.setattr(agent_service.database, "get_use_org_registry", lambda: True)
     options = agent_service._build_agent_options(model=None, resume_session_id="sessao-antiga")
     assert options.env["CLAUDE_CODE_SYNC_PLUGIN_INSTALL"] == "1"
+    assert options.env["CLAUDE_CODE_SYNC_PLUGINS"] == "1"
     assert options.resume == "sessao-antiga"
 
     monkeypatch.setattr(agent_service.database, "get_use_org_registry", lambda: False)

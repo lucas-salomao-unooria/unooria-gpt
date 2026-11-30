@@ -159,7 +159,12 @@ def sanitize_claude_env() -> None:
 # Sessões headless (SDK e ``claude -p``) esperam o sync dos plugins e skills da
 # org com o claude.ai antes da primeira resposta e recarregam o registro. Sem
 # isso a sessão usa o que está em disco e a versão nova só vale na seguinte.
+# ``CLAUDE_CODE_SYNC_PLUGINS``/``CLAUDE_CODE_SYNC_SKILLS`` ligam o sync em modo
+# headless (``-p``/SDK); sem elas ele depende de uma flag da conta no servidor,
+# que nem sempre vem ligada, e a sessão sai sem sincronizar nada.
 ORG_SYNC_WAIT_ENV = {
+    "CLAUDE_CODE_SYNC_PLUGINS": "1",
+    "CLAUDE_CODE_SYNC_SKILLS": "1",
     "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1",
     "CLAUDE_CODE_SYNC_PLUGINS_INSTALL_TIMEOUT_MS": "30000",
     "CLAUDE_CODE_SYNC_SKILLS_WAIT_TIMEOUT_MS": "15000",
@@ -169,6 +174,8 @@ ORG_SYNC_WAIT_ENV = {
 # então dá tempo para o download terminar. No bucket (Cloud Storage FUSE) cada
 # arquivo é um objeto e uma versão nova inteira leva bem mais que 30 s.
 ORG_FORCED_SYNC_WAIT_ENV = {
+    "CLAUDE_CODE_SYNC_PLUGINS": "1",
+    "CLAUDE_CODE_SYNC_SKILLS": "1",
     "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1",
     "CLAUDE_CODE_SYNC_PLUGINS_INSTALL_TIMEOUT_MS": "180000",
     "CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS": "180000",
