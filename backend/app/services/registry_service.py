@@ -1820,7 +1820,7 @@ def _run_org_sync_session() -> subprocess.CompletedProcess[bytes]:
         raise FileNotFoundError("Claude CLI não disponível")
     with tempfile.TemporaryDirectory(prefix="org-sync-") as cwd:
         return subprocess.run(
-            [cli_path, "-p", _ORG_SYNC_PROMPT, "--model", "haiku", "--max-turns", "1", "--debug"],
+            [cli_path, "-p", _ORG_SYNC_PROMPT, "--model", "haiku", "--max-turns", "1"],
             capture_output=True,
             timeout=_ORG_SYNC_TIMEOUT_SECONDS,
             cwd=cwd,
