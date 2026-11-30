@@ -239,10 +239,18 @@ def _build_prompt_with_documents(
 def _compose_system_prompt(
     *,
     project: dict[str, Any] | None = None,
-) -> str | None:
-    if project and (project.get("instructions") or "").strip():
-        return project["instructions"].strip()
-    return None
+) -> dict[str, str]:
+    """System prompt padrão do Claude Code, com as instruções do projeto anexadas.
+
+    Uma string em ``system_prompt`` vira ``--system-prompt`` no CLI e SUBSTITUI o prompt
+    do Claude Code (e ``None`` vira ``--system-prompt ""``, prompt vazio). O preset mantém
+    as orientações de ferramentas/ambiente e soma as instruções via ``--append-system-prompt``.
+    """
+    system_prompt: dict[str, str] = {"type": "preset", "preset": "claude_code"}
+    instructions = (project.get("instructions") or "").strip() if project else ""
+    if instructions:
+        system_prompt["append"] = instructions
+    return system_prompt
 
 
 def _build_agent_options(

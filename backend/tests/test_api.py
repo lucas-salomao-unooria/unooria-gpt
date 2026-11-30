@@ -1031,7 +1031,8 @@ def test_organization_projects_sharing_rbac_and_instructions(
     assert r_editor_chat.status_code == 200
     editor_events = _parse_sse_lines(r_editor_chat.text)
     assert editor_events[-1]["type"] == "done"
-    assert "Sempre responda com foco em análise de risco tático." in captured_options[0].system_prompt
+    assert captured_options[0].system_prompt["preset"] == "claude_code"
+    assert "Sempre responda com foco em análise de risco tático." in captured_options[0].system_prompt["append"]
     assert "diretriz.md" in captured_queries[0]
 
     # 4. Acesso por share_token para Bob (mesmo privado, recebe papel viewer no detalhe)
@@ -1437,11 +1438,11 @@ def test_import_workspace_skills_to_store_and_registry_updated(
     assert (config.SKILLS_STORE_DIR / "claude-generated" / "SKILL.md").is_file()
 
 
-def test_free_model_has_no_system_prompt_without_project_instructions(
+def test_free_model_uses_claude_code_preset_without_project_instructions(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Confirma que ClaudeAgentOptions.system_prompt é None quando não há instruções de projeto."""
+    """Sem instruções de projeto, usa o preset do Claude Code sem ``append`` (nunca prompt vazio)."""
     mcp_service.invalidate_org_mcp_cache()
 
     async def fake_auth_status() -> AuthStatusResponse:
@@ -1488,10 +1489,10 @@ def test_free_model_has_no_system_prompt_without_project_instructions(
     events = _parse_sse_lines(res.text)
     assert events[-1]["type"] == "done"
     assert len(captured_options) == 1
-    assert captured_options[0].system_prompt is None
+    assert captured_options[0].system_prompt == {"type": "preset", "preset": "claude_code"}
     assert captured_options[0].setting_sources == ["user", "project"]
 
-    # Projeto com instruções vazias também mantém system_prompt=None
+    # Projeto com instruções vazias também usa só o preset
     r_proj = client.post(
         "/api/projects",
         json={"name": "Projeto Sem Instruções", "instructions": "   "},
@@ -1504,7 +1505,7 @@ def test_free_model_has_no_system_prompt_without_project_instructions(
         json={"project_id": proj_id, "message": "Teste sem instruções.", "permission_mode": "dontAsk"},
     )
     assert res2.status_code == 200
-    assert captured_options[1].system_prompt is None
+    assert captured_options[1].system_prompt == {"type": "preset", "preset": "claude_code"}
 
 
 def test_mcp_custom_crud_import_json_and_sdk_injection(
