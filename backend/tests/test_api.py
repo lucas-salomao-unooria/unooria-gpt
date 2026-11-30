@@ -3709,3 +3709,65 @@ def test_sessoes_esperam_o_sync_da_org(client, monkeypatch):
     monkeypatch.setattr(agent_service.database, "get_use_org_registry", lambda: False)
     options = agent_service._build_agent_options(model=None, resume_session_id=None)
     assert "CLAUDE_CODE_SYNC_PLUGIN_INSTALL" not in options.env
+
+
+def test_conversa_ocupada_por_outra_pessoa(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Memória central: uma pessoa por vez em cada conversa; a trava sai no fim do turno."""
+
+    async def fake_auth_status() -> AuthStatusResponse:
+        return AuthStatusResponse(
+            logged_in=True,
+            auth_method="claude.ai",
+            api_provider="firstParty",
+            cli_available=True,
+            cli_version="2.1.299",
+        )
+
+    monkeypatch.setattr(auth_service, "get_auth_status", fake_auth_status)
+
+    class FakeClient:
+        def __init__(self, options: Any = None, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *exc: Any) -> bool:
+            return False
+
+        async def query(self, prompt: str, session_id: str = "default") -> None:
+            return None
+
+        async def receive_response(self):
+            yield SystemMessage(subtype="init", data={"session_id": "sess-lock"})
+            yield AssistantMessage(content=[TextBlock(text="ok")], model="m", session_id="sess-lock")
+            yield ResultMessage(
+                subtype="success", duration_ms=1, duration_api_ms=1, is_error=False,
+                num_turns=1, session_id="sess-lock", result="ok",
+            )
+
+        async def interrupt(self) -> None:
+            return None
+
+    monkeypatch.setattr(agent_service, "ClaudeSDKClient", FakeClient)
+
+    conv_id = client.post("/api/conversations", json={"title": "Compartilhada"}).json()["id"]
+    other = database.create_org_user(user_id="user-outro", name="Maria", email="maria@exemplo.com")
+    assert database.try_lock_conversation(conv_id, "outro-turno", other["id"], 120)[0] is True
+
+    res = client.post("/api/chat/stream", json={"conversation_id": conv_id, "message": "oi"})
+    events = _parse_sse_lines(res.text)
+    assert [e["type"] for e in events] == ["error"]
+    assert events[0]["code"] == "CONVERSATION_BUSY"
+    assert events[0]["message"].startswith("Maria está conversando")
+    assert len(client.get(f"/api/conversations/{conv_id}").json()["messages"]) == 0
+
+    database.release_conversation_lock(conv_id, "outro-turno")
+    for _ in range(2):  # dois turnos seguidos: a trava é liberada ao fim de cada um
+        events = _parse_sse_lines(
+            client.post("/api/chat/stream", json={"conversation_id": conv_id, "message": "oi"}).text
+        )
+        assert events[-1]["type"] == "done"

@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
@@ -450,6 +450,23 @@ _DDL_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_design_sessions_updated ON design_sessions(updated_at DESC, created_at DESC)",
+    # Memória central das sessões do Claude (transcripts do CLI). É a fonte oficial:
+    # antes de cada turno é gravada na pasta de quem conversa; depois, volta para cá.
+    # ``subpath`` vazio = transcript principal; senão, arquivo de subagente.
+    """
+    CREATE TABLE IF NOT EXISTS session_transcripts (
+        session_id TEXT NOT NULL,
+        subpath TEXT NOT NULL DEFAULT '',
+        conversation_id TEXT,
+        project_key TEXT NOT NULL,
+        content TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        updated_by TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (session_id, subpath)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_session_transcripts_conv ON session_transcripts(conversation_id)",
 )
 
 
@@ -573,6 +590,11 @@ def init_db() -> None:
         doc_cols = _table_columns(conn, "documents")
         if "project_id" not in doc_cols:
             conn.execute("ALTER TABLE documents ADD COLUMN project_id TEXT")
+
+        conv_cols = _table_columns(conn, "conversations")
+        for col in ("busy_token", "busy_by", "busy_until"):
+            if col not in conv_cols:
+                conn.execute(f"ALTER TABLE conversations ADD COLUMN {col} TEXT")
 
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_id, updated_at DESC)"
@@ -946,6 +968,7 @@ def update_conversation(
 def delete_conversation(conv_id: str) -> bool:
     """Remove uma conversa e suas mensagens em cascata."""
     with get_connection() as conn:
+        conn.execute("DELETE FROM session_transcripts WHERE conversation_id = ?", (conv_id,))
         cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
         return cur.rowcount > 0
 
@@ -2730,3 +2753,127 @@ def delete_design_session(session_id: str) -> bool:
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM design_sessions WHERE id = ?", (session_id,))
         return cur.rowcount > 0
+
+
+# --- Memória central das sessões do Claude -------------------------------------
+
+
+def list_session_transcripts(session_id: str) -> list[dict[str, Any]]:
+    """Arquivos da sessão guardados no banco (principal + subagentes)."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT subpath, project_key, content, size_bytes FROM session_transcripts WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+        return [
+            {
+                "subpath": r["subpath"],
+                "project_key": r["project_key"],
+                "content": r["content"],
+                "size_bytes": r["size_bytes"],
+            }
+            for r in rows
+        ]
+
+
+def session_transcript_sizes(session_id: str) -> dict[str, int]:
+    """``{subpath: tamanho em bytes}`` do que já está no banco para a sessão."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT subpath, size_bytes FROM session_transcripts WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+        return {r["subpath"]: int(r["size_bytes"]) for r in rows}
+
+
+def upsert_session_transcript(
+    *,
+    session_id: str,
+    subpath: str,
+    conversation_id: str | None,
+    project_key: str,
+    content: str,
+    size_bytes: int,
+    updated_by: str | None,
+) -> None:
+    """Grava (ou substitui) um arquivo de transcript da sessão."""
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO session_transcripts (
+                session_id, subpath, conversation_id, project_key, content, size_bytes, updated_by, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (session_id, subpath) DO UPDATE SET
+                conversation_id = excluded.conversation_id,
+                project_key = excluded.project_key,
+                content = excluded.content,
+                size_bytes = excluded.size_bytes,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            """,
+            (session_id, subpath, conversation_id, project_key, content, size_bytes, updated_by, utc_now_iso()),
+        )
+
+
+def delete_conversation_transcripts_except(conversation_id: str, session_id: str) -> None:
+    """Apaga memórias de sessões antigas da conversa (ex.: depois de recomeçar a sessão)."""
+    with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM session_transcripts WHERE conversation_id = ? AND session_id <> ?",
+            (conversation_id, session_id),
+        )
+
+
+# --- Trava "uma pessoa por vez" em cada conversa ---------------------------------
+
+
+def _lock_time(offset_seconds: float = 0) -> str:
+    # Formato fixo (sempre com microssegundos) para a comparação de texto valer.
+    moment = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def try_lock_conversation(
+    conv_id: str, token: str, user_id: str | None, ttl_seconds: float
+) -> tuple[bool, str | None]:
+    """Tenta travar a conversa para um turno.
+
+    Retorna ``(True, None)`` se travou; ``(False, quem_está_usando)`` se outra
+    pessoa está com a conversa; ``(False, None)`` se a conversa não existe.
+    """
+    now = _lock_time()
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            UPDATE conversations
+               SET busy_token = ?, busy_by = ?, busy_until = ?
+             WHERE id = ? AND (busy_until IS NULL OR busy_until < ?)
+            """,
+            (token, user_id, _lock_time(ttl_seconds), conv_id, now),
+        )
+        if cur.rowcount == 1:
+            return True, None
+        row = conn.execute("SELECT busy_by FROM conversations WHERE id = ?", (conv_id,)).fetchone()
+        if row is None:
+            return False, None
+        return False, row["busy_by"] or ""
+
+
+def renew_conversation_lock(conv_id: str, token: str, ttl_seconds: float) -> None:
+    """Estende a trava enquanto o turno ainda está rodando."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE conversations SET busy_until = ? WHERE id = ? AND busy_token = ?",
+            (_lock_time(ttl_seconds), conv_id, token),
+        )
+
+
+def release_conversation_lock(conv_id: str, token: str) -> None:
+    """Libera a trava (só se ainda for deste turno)."""
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE conversations SET busy_token = NULL, busy_by = NULL, busy_until = NULL "
+            "WHERE id = ? AND busy_token = ?",
+            (conv_id, token),
+        )

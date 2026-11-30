@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import logging
 import shutil
 import uuid
 from pathlib import Path
@@ -31,7 +33,16 @@ from claude_agent_sdk.types import (
 )
 
 from app import config, database
-from app.services import artifact_service, auth_service, mcp_service, project_service, registry_service
+from app.services import (
+    artifact_service,
+    auth_service,
+    mcp_service,
+    project_service,
+    registry_service,
+    transcript_service,
+)
+
+logger = logging.getLogger(__name__)
 
 ACTIVE_CLIENTS: dict[str, ClaudeSDKClient] = {}
 PENDING_PERMISSIONS: dict[str, dict[str, Any]] = {}
@@ -286,59 +297,6 @@ def _build_agent_options(
     return ClaudeAgentOptions(**options_kwargs)
 
 
-def _session_transcript_roots() -> list[Path]:
-    """Pastas ``projects/`` de todos os ``CLAUDE_CONFIG_DIR`` onde um transcript pode estar."""
-    roots: list[Path] = []
-    if config.CLAUDE_USERS_DIR.is_dir():
-        roots.extend(p / "config" / "projects" for p in config.CLAUDE_USERS_DIR.iterdir() if p.is_dir())
-    roots.append(Path.home() / ".claude" / "projects")
-    return roots
-
-
-def ensure_session_transcript(session_id: str) -> bool:
-    """Garante que o transcript da sessão esteja no ``CLAUDE_CONFIG_DIR`` de quem vai retomá-la.
-
-    No modo multiusuário cada pessoa tem o próprio ``CLAUDE_CONFIG_DIR``, e o CLI só
-    retoma (``--resume``) sessões cujo ``projects/<cwd>/<id>.jsonl`` está na pasta
-    dela. Numa conversa de projeto compartilhado, quem continua pode não ser quem
-    começou: copiamos a versão mais recente do transcript (de qualquer usuário) para
-    a pasta atual. Retorna ``False`` se não existe transcript em lugar nenhum.
-    """
-    if not session_id or "/" in session_id or ".." in session_id:
-        return False
-    filename = f"{session_id}.jsonl"
-    target_projects = config.claude_home() / "projects"
-
-    newest: Path | None = None
-    newest_mtime = -1.0
-    for root in _session_transcript_roots():
-        if not root.is_dir():
-            continue
-        for candidate in root.glob(f"*/{filename}"):
-            try:
-                mtime = candidate.stat().st_mtime
-            except OSError:
-                continue
-            if mtime > newest_mtime:
-                newest, newest_mtime = candidate, mtime
-    if newest is None:
-        return False
-
-    target = target_projects / newest.parent.name / filename
-    try:
-        if target.resolve() == newest.resolve():
-            return True
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(newest, target)
-        # Transcripts de subagentes ficam em ``<id>/`` ao lado do .jsonl.
-        side_dir = newest.parent / session_id
-        if side_dir.is_dir():
-            shutil.copytree(side_dir, target.parent / session_id, dirs_exist_ok=True)
-    except OSError:
-        return target.is_file()
-    return True
-
-
 def _is_resume_failure(exc: Exception) -> bool:
     """Identifica se a exceção indica sessão expirada/inexistente no resume."""
     msg = str(exc).lower()
@@ -366,7 +324,84 @@ def _snapshot_workspace_files() -> dict[str, tuple[int, int]]:
     return snap
 
 
+CONVERSATION_LOCK_TTL_SECONDS = 120
+CONVERSATION_LOCK_RENEW_SECONDS = 30
+
+
 async def stream_chat(
+    *,
+    conversation_id: str | None,
+    message: str,
+    document_ids: list[str] | None = None,
+    model: str | None = None,
+    project_id: str | None = None,
+    user_id: str | None = None,
+    permission_mode: str | None = None,
+) -> AsyncIterator[str]:
+    """Executa o turno do agente, uma pessoa por vez em cada conversa.
+
+    Com a memória central, duas pessoas respondendo ao mesmo tempo na mesma
+    conversa fariam uma sobrescrever a memória da outra. A trava fica no banco
+    (vale entre instâncias do Cloud Run) e é renovada enquanto o turno roda; se a
+    instância morrer, expira sozinha em ``CONVERSATION_LOCK_TTL_SECONDS``.
+    """
+    turn_kwargs = {
+        "conversation_id": conversation_id,
+        "message": message,
+        "document_ids": document_ids,
+        "model": model,
+        "project_id": project_id,
+        "user_id": user_id,
+        "permission_mode": permission_mode,
+    }
+    if not conversation_id:
+        async with contextlib.aclosing(_stream_chat_turn(**turn_kwargs)) as events:
+            async for event in events:
+                yield event
+        return
+
+    token = uuid.uuid4().hex
+    holder_id = project_service.resolve_user(user_id).get("id")
+    acquired, busy_by = database.try_lock_conversation(
+        conversation_id, token, holder_id, CONVERSATION_LOCK_TTL_SECONDS
+    )
+    if not acquired and busy_by is not None:
+        holder = database.get_org_user(busy_by) if busy_by else None
+        who = (holder or {}).get("name") or "Outra pessoa"
+        yield _sse_event(
+            "error",
+            {
+                "code": "CONVERSATION_BUSY",
+                "conversation_id": conversation_id,
+                "message": f"{who} está conversando nesta conversa agora. "
+                "Aguarde a resposta terminar e envie de novo.",
+            },
+        )
+        return
+
+    async def _renew() -> None:
+        while True:
+            await asyncio.sleep(CONVERSATION_LOCK_RENEW_SECONDS)
+            try:
+                await asyncio.to_thread(
+                    database.renew_conversation_lock, conversation_id, token, CONVERSATION_LOCK_TTL_SECONDS
+                )
+            except Exception:
+                logger.exception("Falha ao renovar a trava da conversa %s", conversation_id)
+
+    renew_task = asyncio.create_task(_renew()) if acquired else None
+    try:
+        async with contextlib.aclosing(_stream_chat_turn(**turn_kwargs)) as events:
+            async for event in events:
+                yield event
+    finally:
+        if renew_task is not None:
+            renew_task.cancel()
+        if acquired:
+            database.release_conversation_lock(conversation_id, token)
+
+
+async def _stream_chat_turn(
     *,
     conversation_id: str | None,
     message: str,
@@ -862,10 +897,10 @@ async def stream_chat(
     async def _sdk_worker() -> None:
         nonlocal observed_session_id, turn_failed, resume_session_id
         try:
-            # Conversa compartilhada: quem continua pode não ser quem começou, e o
-            # transcript da sessão precisa estar no CLAUDE_CONFIG_DIR dessa pessoa.
+            # A memória da sessão vem do banco (memória central) para a pasta de
+            # quem está conversando: em projeto compartilhado, pode não ser quem começou.
             if resume_session_id and not await asyncio.to_thread(
-                ensure_session_transcript, resume_session_id
+                transcript_service.materialize, resume_session_id
             ):
                 database.update_conversation(conv_id, clear_session_id=True)
                 resume_session_id = None
@@ -900,6 +935,12 @@ async def stream_chat(
                 )
             )
         finally:
+            # Devolve ao banco o que o CLI escreveu, mesmo se o turno falhou.
+            if observed_session_id:
+                try:
+                    await asyncio.to_thread(transcript_service.persist, conv_id, observed_session_id)
+                except Exception:
+                    logger.exception("Falha ao salvar a memória da sessão %s", observed_session_id)
             await event_queue.put(None)
 
     worker_task = asyncio.create_task(_sdk_worker())
