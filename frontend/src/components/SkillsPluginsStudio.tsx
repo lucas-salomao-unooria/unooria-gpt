@@ -111,7 +111,8 @@ export function SkillsPluginsStudio({
   const [activeTab, setActiveTab] = useState<StudioTab>("catalog");
   const [refreshingAll, setRefreshingAll] = useState(false);
 
-  // "Atualizar" do topo: catálogo local + registro da org. O ícone gira enquanto
+  // "Recarregar" do topo: relê catálogo local + registro da org, sem forçar o
+  // sync com o claude.ai (isso é o "Atualizar da Organização"). O ícone gira enquanto
   // os dois rodam, por no mínimo 400 ms, para o clique sempre ter retorno visível
   // (do cache, a resposta chega antes de dar para ver a animação).
   const handleRefreshAll = async () => {
