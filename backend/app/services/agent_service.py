@@ -286,10 +286,63 @@ def _build_agent_options(
     return ClaudeAgentOptions(**options_kwargs)
 
 
+def _session_transcript_roots() -> list[Path]:
+    """Pastas ``projects/`` de todos os ``CLAUDE_CONFIG_DIR`` onde um transcript pode estar."""
+    roots: list[Path] = []
+    if config.CLAUDE_USERS_DIR.is_dir():
+        roots.extend(p / "config" / "projects" for p in config.CLAUDE_USERS_DIR.iterdir() if p.is_dir())
+    roots.append(Path.home() / ".claude" / "projects")
+    return roots
+
+
+def ensure_session_transcript(session_id: str) -> bool:
+    """Garante que o transcript da sessão esteja no ``CLAUDE_CONFIG_DIR`` de quem vai retomá-la.
+
+    No modo multiusuário cada pessoa tem o próprio ``CLAUDE_CONFIG_DIR``, e o CLI só
+    retoma (``--resume``) sessões cujo ``projects/<cwd>/<id>.jsonl`` está na pasta
+    dela. Numa conversa de projeto compartilhado, quem continua pode não ser quem
+    começou: copiamos a versão mais recente do transcript (de qualquer usuário) para
+    a pasta atual. Retorna ``False`` se não existe transcript em lugar nenhum.
+    """
+    if not session_id or "/" in session_id or ".." in session_id:
+        return False
+    filename = f"{session_id}.jsonl"
+    target_projects = config.claude_home() / "projects"
+
+    newest: Path | None = None
+    newest_mtime = -1.0
+    for root in _session_transcript_roots():
+        if not root.is_dir():
+            continue
+        for candidate in root.glob(f"*/{filename}"):
+            try:
+                mtime = candidate.stat().st_mtime
+            except OSError:
+                continue
+            if mtime > newest_mtime:
+                newest, newest_mtime = candidate, mtime
+    if newest is None:
+        return False
+
+    target = target_projects / newest.parent.name / filename
+    try:
+        if target.resolve() == newest.resolve():
+            return True
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(newest, target)
+        # Transcripts de subagentes ficam em ``<id>/`` ao lado do .jsonl.
+        side_dir = newest.parent / session_id
+        if side_dir.is_dir():
+            shutil.copytree(side_dir, target.parent / session_id, dirs_exist_ok=True)
+    except OSError:
+        return target.is_file()
+    return True
+
+
 def _is_resume_failure(exc: Exception) -> bool:
     """Identifica se a exceção indica sessão expirada/inexistente no resume."""
     msg = str(exc).lower()
-    keywords = ("session", "resume", "not found", "expired", "invalid", "no conversation")
+    keywords = ("session", "resume", "not found", "expired", "invalid", "no conversation", "no session")
     return any(k in msg for k in keywords)
 
 
@@ -649,6 +702,8 @@ async def stream_chat(
         )
         return PermissionResultDeny(behavior="deny", message=deny_msg)
 
+    cli_stderr: list[str] = []
+
     async def _run_sdk_turn(session_to_resume: str | None) -> None:
         nonlocal observed_session_id
         use_org_mcps = database.get_use_org_mcps()
@@ -660,6 +715,9 @@ async def stream_chat(
             permission_mode=effective_permission_mode,
             can_use_tool=can_use_tool_callback,
         )
+        # Guarda o stderr do CLI: sem isso o erro vira só "Check stderr output for details".
+        cli_stderr.clear()
+        options.stderr = lambda line: cli_stderr.append(line) if len(cli_stderr) < 200 else None
         turn_streamed_text = False
         turn_streamed_thinking = False
 
@@ -802,13 +860,27 @@ async def stream_chat(
     turn_failed = False
 
     async def _sdk_worker() -> None:
-        nonlocal observed_session_id, turn_failed
+        nonlocal observed_session_id, turn_failed, resume_session_id
         try:
+            # Conversa compartilhada: quem continua pode não ser quem começou, e o
+            # transcript da sessão precisa estar no CLAUDE_CONFIG_DIR dessa pessoa.
+            if resume_session_id and not await asyncio.to_thread(
+                ensure_session_transcript, resume_session_id
+            ):
+                database.update_conversation(conv_id, clear_session_id=True)
+                resume_session_id = None
+                observed_session_id = None
             try:
                 await _run_sdk_turn(resume_session_id)
             except Exception as exc:
+                stderr_text = "\n".join(cli_stderr)
                 # Fallback automático se o resume falhar por sessão expirada antes de emitir conteúdo
-                if resume_session_id and not full_text_parts and not tool_calls and _is_resume_failure(exc):
+                if (
+                    resume_session_id
+                    and not full_text_parts
+                    and not tool_calls
+                    and (_is_resume_failure(exc) or _is_resume_failure(Exception(stderr_text)))
+                ):
                     database.update_conversation(conv_id, clear_session_id=True)
                     observed_session_id = None
                     await _run_sdk_turn(None)
@@ -822,7 +894,8 @@ async def stream_chat(
                     {
                         "code": "AGENT_EXECUTION_ERROR",
                         "conversation_id": conv_id,
-                        "message": f"Erro durante execução do agente: {exc}",
+                        "message": f"Erro durante execução do agente: {exc}"
+                        + (f"\n{chr(10).join(cli_stderr[-10:])}" if cli_stderr else ""),
                     },
                 )
             )

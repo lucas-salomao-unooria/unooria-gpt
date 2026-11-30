@@ -555,7 +555,9 @@ export default function HomePage() {
       if (detail.model) setModel(detail.model);
       setPermissionMode(detail.permission_mode || "default");
       setPermissionRequests([]);
-      setAttachedDocs(detail.documents || []);
+      // Documentos já vinculados à conversa ficam no workspace dela (o backend os
+      // disponibiliza a cada turno); o composer começa vazio, só com anexos novos.
+      setAttachedDocs([]);
 
       let convArtifacts = detail.artifacts || [];
       if (convArtifacts.length === 0) {

@@ -66,3 +66,41 @@ def test_pastas_sincronizadas_da_org_seguem_o_usuario(monkeypatch, tmp_path):
     finally:
         config.CURRENT_USER_ID.reset(tok)
 
+
+
+def test_outro_usuario_retoma_sessao_compartilhada(monkeypatch, tmp_path):
+    """Conversa de projeto compartilhado: quem continua recebe o transcript de quem começou."""
+    import os
+    from app.services import agent_service
+
+    monkeypatch.setenv("CLAUDE_CREDENTIALS_PER_USER", "true")
+    monkeypatch.setattr(config, "CLAUDE_USERS_DIR", tmp_path / "claude-users")
+    monkeypatch.setattr(agent_service.Path, "home", lambda: tmp_path / "home")
+
+    src = tmp_path / "claude-users" / "user-a" / "config" / "projects" / "-app-data-agent-workspace"
+    src.mkdir(parents=True)
+    (src / "sess-1.jsonl").write_text('{"v": "a"}\n')
+    (src / "sess-1").mkdir()
+    (src / "sess-1" / "agent-x.jsonl").write_text("{}\n")
+
+    tok = config.CURRENT_USER_ID.set("user-b")
+    try:
+        assert agent_service.ensure_session_transcript("sess-1") is True
+        dst = tmp_path / "claude-users" / "user-b" / "config" / "projects" / "-app-data-agent-workspace"
+        assert (dst / "sess-1.jsonl").read_text() == '{"v": "a"}\n'
+        assert (dst / "sess-1" / "agent-x.jsonl").is_file()
+
+        # B continuou a conversa; depois A retoma e recebe a versão mais nova.
+        (dst / "sess-1.jsonl").write_text('{"v": "a"}\n{"v": "b"}\n')
+        os.utime(dst / "sess-1.jsonl", (2_000_000_000, 2_000_000_000))
+        assert agent_service.ensure_session_transcript("inexistente") is False
+        assert agent_service.ensure_session_transcript("../x") is False
+    finally:
+        config.CURRENT_USER_ID.reset(tok)
+
+    tok = config.CURRENT_USER_ID.set("user-a")
+    try:
+        assert agent_service.ensure_session_transcript("sess-1") is True
+        assert (src / "sess-1.jsonl").read_text().count("\n") == 2
+    finally:
+        config.CURRENT_USER_ID.reset(tok)
