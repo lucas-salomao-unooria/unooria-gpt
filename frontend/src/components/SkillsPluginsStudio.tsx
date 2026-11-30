@@ -1055,7 +1055,7 @@ export function SkillsPluginsStudio({
               <RefreshCw
                 className={`w-3.5 h-3.5 ${refreshingAll ? "animate-spin" : ""}`}
               />
-              Atualizar
+              Recarregar
             </button>
           </div>
         </div>
