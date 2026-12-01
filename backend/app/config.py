@@ -206,7 +206,19 @@ def build_sanitized_subprocess_env() -> dict[str, str]:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = saved_token
     else:
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+
+    # O container (Cloud Run) roda como root, e o CLI recusa ``bypassPermissions``
+    # (``--dangerously-skip-permissions``) para root fora de sandbox. O container já
+    # é o sandbox, então avisamos o CLI; sem isso o modo "acesso total" falha ao abrir a sessão.
+    if _running_as_root():
+        env.setdefault("IS_SANDBOX", "1")
     return env
+
+
+def _running_as_root() -> bool:
+    """Indica se o processo roda com UID efetivo 0 (sempre ``False`` onde não há ``geteuid``)."""
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
 
 
 def ensure_directories() -> None:
