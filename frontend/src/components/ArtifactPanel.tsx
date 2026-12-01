@@ -701,8 +701,9 @@ export function ArtifactPanel({
               />
             </div>
           ) : activeType === "markdown" || activeType === "document" ? (
-            <div className="flex-1 overflow-y-auto p-6">
-              <div className="markdown-body max-w-3xl mx-auto">
+            <div className={`flex-1 overflow-y-auto ${fullscreen ? "px-6 py-8 md:px-12" : "p-6"}`}>
+              {/* Em tela cheia o texto usa quase toda a largura (tabelas largas cabem sem rolar). */}
+              <div className={`markdown-body mx-auto ${fullscreen ? "max-w-[1400px]" : "max-w-3xl"}`}>
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>
                   {isDirty ? editedContent : activeDetail?.content ?? ""}
                 </ReactMarkdown>
