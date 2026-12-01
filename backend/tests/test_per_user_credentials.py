@@ -212,3 +212,16 @@ def test_links_das_pastas_sincronizadas_viram_pastas_reais(monkeypatch, tmp_path
             assert pasta.is_dir() and not pasta.is_symlink()
     finally:
         config.CURRENT_USER_ID.reset(tok)
+
+
+def test_env_marca_sandbox_quando_roda_como_root(monkeypatch):
+    monkeypatch.delenv("IS_SANDBOX", raising=False)
+    monkeypatch.setattr(config, "_running_as_root", lambda: True)
+    assert config.build_sanitized_subprocess_env()["IS_SANDBOX"] == "1"
+    assert config.build_org_sync_session_env()["IS_SANDBOX"] == "1"
+
+
+def test_env_nao_marca_sandbox_fora_do_root(monkeypatch):
+    monkeypatch.delenv("IS_SANDBOX", raising=False)
+    monkeypatch.setattr(config, "_running_as_root", lambda: False)
+    assert "IS_SANDBOX" not in config.build_sanitized_subprocess_env()
