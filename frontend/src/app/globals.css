@@ -37,30 +37,46 @@
   --scrollbar-thumb-hover: rgba(68, 71, 70, 0.38);
 }
 
+/* Tema escuro: base em cinzas neutros (grafite), sem tingir os fundos de azul/roxo.
+   O roxo da marca fica nos pontos de ação: botões de destaque (com brilho), foco,
+   item ativo do menu e código inline. Assim a cor ganha peso por ser escassa. */
 .dark {
-  --bg-app: #08091F;
-  --bg-surface: #0e1039;
-  --bg-elevated: #171A4A;
-  --bg-user-bubble: #23285E;
-  --text-primary: #F1F0F8;
-  --text-secondary: #B3AFCB;
-  --border-subtle: #262A5C;
-  --accent: #7fa5e2;
+  --bg-app: #0C0C0E;
+  --bg-surface: #131316;
+  --bg-elevated: #1B1B1F;
+  --bg-user-bubble: #232328;
+  --text-primary: #EDEDF0;
+  --text-secondary: #A1A1AB;
+  --border-subtle: #27272C;
+  --accent: #A99CF5;
 
-  --bg-hover: rgba(241, 240, 248, 0.07);
-  --bg-active-nav: #2A3170;
-  --bg-code-block: #0B0D2B;
-  --bg-code-inline: rgba(127, 165, 226, 0.16);
-  --accent-hover: #9DBBEA;
-  --accent-soft: rgba(127, 165, 226, 0.16);
+  --bg-hover: rgba(255, 255, 255, 0.05);
+  --bg-active-nav: rgba(169, 156, 245, 0.13);
+  --bg-code-block: #101013;
+  --bg-code-inline: rgba(169, 156, 245, 0.14);
+  --accent-hover: #BEB4F8;
+  --accent-soft: rgba(169, 156, 245, 0.14);
+  --accent-glow: rgba(139, 118, 245, 0.5);
   --success: #81C995;
   --success-soft: rgba(129, 201, 149, 0.14);
   --warning: #FDD663;
   --warning-soft: rgba(253, 214, 99, 0.14);
   --danger: #F28B82;
   --danger-soft: rgba(242, 139, 130, 0.14);
-  --scrollbar-thumb: rgba(196, 199, 197, 0.2);
-  --scrollbar-thumb-hover: rgba(196, 199, 197, 0.36);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+}
+
+/* Botões de destaque no escuro: halo roxo suave, que reforça a hierarquia sem pintar o fundo. */
+.dark [class*="bg-[var(--accent)]"] {
+  box-shadow: 0 0 0 1px rgba(169, 156, 245, 0.35), 0 6px 22px -6px var(--accent-glow);
+}
+.dark [class*="bg-[var(--accent)]"]:hover:not(:disabled) {
+  box-shadow: 0 0 0 1px rgba(190, 180, 248, 0.5), 0 8px 28px -6px var(--accent-glow);
+}
+
+.dark ::selection {
+  background: rgba(169, 156, 245, 0.3);
 }
 
 @theme inline {
