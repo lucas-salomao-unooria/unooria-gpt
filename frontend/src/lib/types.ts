@@ -635,3 +635,15 @@ export interface DesignCommandResponse {
   status: string;
   output: string;
 }
+
+/** Token do GitHub do versionamento das missões (nunca traz o token). */
+export interface GithubCredentialsStatus {
+  configured: boolean;
+  source: "usuario" | "organizacao" | "nenhum";
+  repo: string;
+  login?: string | null;
+  name?: string | null;
+  email?: string | null;
+  can_push?: boolean | null;
+  saved_at?: string | null;
+}

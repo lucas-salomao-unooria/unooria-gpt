@@ -253,6 +253,33 @@ def _compose_system_prompt(
     return system_prompt
 
 
+def missoes_workdir(conversation_id: str) -> Path:
+    """Pasta da missão da conversa: o hook de versionamento baixa e sobe os artefatos daqui."""
+    return config.AGENT_WORKSPACE_DIR / "conversations" / conversation_id / "missao"
+
+
+def _apply_missoes_env(
+    env: dict[str, str],
+    *,
+    conversation_id: str | None,
+    author: dict[str, Any] | None,
+) -> None:
+    """Ambiente do hook de versionamento das missões (plugins de missão).
+
+    Todas as conversas dividem o mesmo ``cwd``; sem uma pasta por conversa, o hook ligaria
+    todas à mesma missão. O autor dos commits é quem está no turno: o do token do GitHub
+    salvo (``config.build_sanitized_subprocess_env``) ou, sem ele, o usuário da plataforma.
+    """
+    if conversation_id:
+        env["MISSOES_PASTA_TRABALHO"] = str(missoes_workdir(conversation_id))
+    if author and not env.get("MISSOES_GIT_NAME"):
+        name = str(author.get("name") or "").strip()
+        email = str(author.get("email") or "").strip()
+        if name and email:
+            env["MISSOES_GIT_NAME"] = name
+            env["MISSOES_GIT_EMAIL"] = email
+
+
 def _build_agent_options(
     *,
     model: str | None,
@@ -261,6 +288,8 @@ def _build_agent_options(
     project_id: str | None = None,
     permission_mode: str = "default",
     can_use_tool: Any = None,
+    conversation_id: str | None = None,
+    author: dict[str, Any] | None = None,
 ) -> ClaudeAgentOptions:
     """Constrói ``ClaudeAgentOptions`` com workspace, plugins ativos, MCPs, permissões e ambiente sanitizado."""
     active_plugin_paths = registry_service.get_active_plugin_paths()
@@ -278,6 +307,7 @@ def _build_agent_options(
         else config.build_sanitized_subprocess_env()
     )
     env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "true" if use_org_mcps else "false"
+    _apply_missoes_env(env, conversation_id=conversation_id, author=author)
 
     allowed_tools = (
         list(ALL_TOOLS) if effective_mode == "bypassPermissions" else list(READ_ONLY_SAFE_TOOLS)
@@ -757,6 +787,8 @@ async def _stream_chat_turn(
             project_id=effective_project_id,
             permission_mode=effective_permission_mode,
             can_use_tool=can_use_tool_callback,
+            conversation_id=conv_id,
+            author=current_user,
         )
         # Guarda o stderr do CLI: sem isso o erro vira só "Check stderr output for details".
         cli_stderr.clear()

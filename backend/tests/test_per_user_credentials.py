@@ -225,3 +225,120 @@ def test_env_nao_marca_sandbox_fora_do_root(monkeypatch):
     monkeypatch.delenv("IS_SANDBOX", raising=False)
     monkeypatch.setattr(config, "_running_as_root", lambda: False)
     assert "IS_SANDBOX" not in config.build_sanitized_subprocess_env()
+
+def test_token_do_github_e_de_cada_usuario(monkeypatch, tmp_path):
+    """Versionamento das missões: o token de A vai só para as sessões de A, com A como autor."""
+    monkeypatch.setenv("CLAUDE_CREDENTIALS_PER_USER", "true")
+    monkeypatch.setattr(config, "CLAUDE_USERS_DIR", tmp_path / "claude-users")
+    monkeypatch.delenv("MISSOES_GITHUB_TOKEN", raising=False)
+
+    tok = config.CURRENT_USER_ID.set("user-a")
+    config.save_github_credentials(
+        {"token": "github_pat_a", "login": "ana", "name": "Ana Souza", "email": "ana@x.org", "can_push": True}
+    )
+    env_a = config.build_sanitized_subprocess_env()
+    config.CURRENT_USER_ID.reset(tok)
+
+    tok = config.CURRENT_USER_ID.set("user-b")
+    env_b = config.build_sanitized_subprocess_env()
+    config.CURRENT_USER_ID.reset(tok)
+
+    assert env_a["MISSOES_GITHUB_TOKEN"] == "github_pat_a"
+    assert (env_a["MISSOES_GIT_NAME"], env_a["MISSOES_GIT_EMAIL"]) == ("Ana Souza", "ana@x.org")
+    assert "MISSOES_GITHUB_TOKEN" not in env_b and "MISSOES_GIT_NAME" not in env_b
+    assert (tmp_path / "claude-users" / "user-a" / "github_token.json").is_file()
+    assert "MISSOES_GITHUB_TOKEN" not in __import__("os").environ
+
+    tok = config.CURRENT_USER_ID.set("user-a")
+    config.save_github_credentials(None)
+    assert config.load_github_credentials() is None
+    config.CURRENT_USER_ID.reset(tok)
+
+
+def test_sem_token_pessoal_vale_o_da_org(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CREDENTIALS_PER_USER", "true")
+    monkeypatch.setattr(config, "CLAUDE_USERS_DIR", tmp_path / "claude-users")
+    monkeypatch.setenv("MISSOES_GITHUB_TOKEN", "github_pat_org")
+    tok = config.CURRENT_USER_ID.set("user-c")
+    try:
+        assert config.build_sanitized_subprocess_env()["MISSOES_GITHUB_TOKEN"] == "github_pat_org"
+    finally:
+        config.CURRENT_USER_ID.reset(tok)
+
+
+def test_cada_conversa_tem_a_sua_pasta_de_missao(monkeypatch, tmp_path):
+    from app.services import agent_service
+
+    monkeypatch.setattr(config, "AGENT_WORKSPACE_DIR", tmp_path / "ws")
+    env = {}
+    agent_service._apply_missoes_env(env, conversation_id="c1", author={"name": "Beto", "email": "beto@x.org"})
+    assert env["MISSOES_PASTA_TRABALHO"] == str(tmp_path / "ws" / "conversations" / "c1" / "missao")
+    assert (env["MISSOES_GIT_NAME"], env["MISSOES_GIT_EMAIL"]) == ("Beto", "beto@x.org")
+
+    # o autor do token do GitHub salvo vence o da plataforma
+    env = {"MISSOES_GIT_NAME": "Ana Souza", "MISSOES_GIT_EMAIL": "ana@x.org"}
+    agent_service._apply_missoes_env(env, conversation_id="c2", author={"name": "Beto", "email": "beto@x.org"})
+    assert env["MISSOES_GIT_NAME"] == "Ana Souza"
+
+
+def test_estado_do_hook_nao_vira_artefato(monkeypatch, tmp_path):
+    from app.services import artifact_service
+
+    monkeypatch.setattr(config, "AGENT_WORKSPACE_DIR", tmp_path / "ws")
+    base = tmp_path / "ws" / "conversations" / "c1" / "missao"
+    assert artifact_service._is_ignored_workspace_path(base / ".missao-entreredes.json")
+    assert artifact_service._is_ignored_workspace_path(base / "memory.md.tmp-missao")
+    assert not artifact_service._is_ignored_workspace_path(base / "01-takeaway.md")
+
+
+import httpx as _httpx  # noqa: E402
+
+_ASYNC_CLIENT_REAL = _httpx.AsyncClient
+
+
+def _github_falso(monkeypatch, repo_status=200, push=True, email=None):
+    import httpx
+
+    from app.services import github_credentials_service as svc
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") != "Bearer tok":
+            return httpx.Response(401)
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"id": 7, "login": "ana", "name": "Ana Souza", "email": email})
+        if request.url.path == f"/repos/{config.MISSOES_REPO}":
+            return httpx.Response(repo_status, json={"permissions": {"push": push}})
+        if request.url.path == "/user/emails":
+            return httpx.Response(403)
+        return httpx.Response(404)
+
+    original = _ASYNC_CLIENT_REAL
+    monkeypatch.setattr(
+        svc.httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(responder), **kw)
+    )
+    return svc
+
+
+def test_validacao_do_token_no_github(monkeypatch):
+    import asyncio
+
+    import pytest
+    from fastapi import HTTPException
+
+    svc = _github_falso(monkeypatch)
+    info = asyncio.run(svc._validate("tok"))
+    assert info == {"login": "ana", "name": "Ana Souza", "email": "7+ana@users.noreply.github.com", "can_push": True}
+
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(svc._validate("outro"))
+    assert e.value.status_code == 400 and "recusou" in e.value.detail
+
+    svc = _github_falso(monkeypatch, repo_status=404)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(svc._validate("tok"))
+    assert "não enxerga" in e.value.detail
+
+    svc = _github_falso(monkeypatch, push=False)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(svc._validate("tok"))
+    assert "não pode gravar" in e.value.detail

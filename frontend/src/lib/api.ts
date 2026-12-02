@@ -5,6 +5,7 @@ import type {
   AudioTranscribeResponse,
   AuthLoginResponse,
   AuthLogoutResponse,
+  GithubCredentialsStatus,
   AuthModelsResponse,
   AuthStatus,
   SlashCommand,
@@ -475,6 +476,25 @@ export async function saveSubscriptionToken(
   return requestJson<AuthStatus>("/api/auth/token", {
     method: "POST",
     body: JSON.stringify({ oauth_token: oauthToken }),
+  });
+}
+
+export async function getGithubCredentials(): Promise<GithubCredentialsStatus> {
+  return requestJson<GithubCredentialsStatus>("/api/auth/github");
+}
+
+export async function saveGithubCredentials(
+  token: string
+): Promise<GithubCredentialsStatus> {
+  return requestJson<GithubCredentialsStatus>("/api/auth/github", {
+    method: "PUT",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export async function deleteGithubCredentials(): Promise<GithubCredentialsStatus> {
+  return requestJson<GithubCredentialsStatus>("/api/auth/github", {
+    method: "DELETE",
   });
 }
 

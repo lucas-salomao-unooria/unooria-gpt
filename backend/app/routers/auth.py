@@ -12,9 +12,11 @@ from app.schemas import (
     AuthModelsResponse,
     AuthStatusResponse,
     AuthTokenRequest,
+    GithubCredentialsRequest,
+    GithubCredentialsStatus,
     SlashCommandOut,
 )
-from app.services import auth_service
+from app.services import auth_service, github_credentials_service
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -66,3 +68,21 @@ async def auth_save_token(payload: AuthTokenRequest) -> AuthStatusResponse:
 async def auth_logout() -> AuthLogoutResponse:
     """Encerra a sessão de assinatura no Claude CLI e limpa token salvo."""
     return await auth_service.logout_subscription()
+
+
+@router.get("/github", response_model=GithubCredentialsStatus)
+async def github_status() -> GithubCredentialsStatus:
+    """Situação do token do GitHub (versionamento das missões) do usuário atual."""
+    return github_credentials_service.get_status()
+
+
+@router.put("/github", response_model=GithubCredentialsStatus)
+async def github_save(payload: GithubCredentialsRequest) -> GithubCredentialsStatus:
+    """Valida no GitHub e salva o token do usuário atual para versionar as missões."""
+    return await github_credentials_service.save_token(payload.token)
+
+
+@router.delete("/github", response_model=GithubCredentialsStatus)
+async def github_delete() -> GithubCredentialsStatus:
+    """Remove o token do GitHub do usuário atual."""
+    return github_credentials_service.delete_token()
