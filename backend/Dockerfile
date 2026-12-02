@@ -8,7 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Dependências de sistema (ffmpeg para áudio, git para GitHub skills, Node.js + Claude CLI)
+# Dependências de sistema (ffmpeg para áudio, git para GitHub skills e para o hook que versiona as
+# missões em letramentodigital/missoes-entreredes, Node.js + Claude CLI). O python3 da imagem roda o hook.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     ca-certificates \

@@ -160,6 +160,9 @@ def _is_ignored_workspace_path(resolved_path: Path) -> bool:
         return True
     if ".claude" in parts:
         return True
+    # Estado e temporários do hook de versionamento das missões (plugins de missão).
+    if parts[-1] == ".missao-entreredes.json" or parts[-1].endswith((".tmp-missao", ".missao-entreredes.json.tmp")):
+        return True
     if len(parts) >= 3 and parts[0] == "conversations" and parts[2] == "documents":
         return True
     if len(parts) >= 2 and parts[0] == "documents":

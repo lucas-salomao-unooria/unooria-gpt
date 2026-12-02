@@ -24,6 +24,7 @@ import {
   submitLoginCode,
 } from "@/lib/api";
 import type { AuthStatus } from "@/lib/types";
+import { GithubTokenSection } from "@/components/GithubTokenSection";
 
 interface SubscriptionModalProps {
   open: boolean;
@@ -272,7 +273,7 @@ export function SubscriptionModal({
       onClick={handleClose}
     >
       <div
-        className="w-full max-w-lg rounded-3xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-2xl overflow-hidden"
+        className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--border-subtle)]">
@@ -592,6 +593,8 @@ export function SubscriptionModal({
               </button>
             </div>
           )}
+
+          <GithubTokenSection open={open} />
         </div>
       </div>
     </div>

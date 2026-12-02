@@ -37,6 +37,23 @@ class AuthLoginCodeRequest(BaseModel):
     code: str
 
 
+class GithubCredentialsRequest(BaseModel):
+    token: str
+
+
+class GithubCredentialsStatus(BaseModel):
+    """Token do GitHub do versionamento das missões (nunca devolve o token)."""
+
+    configured: bool
+    source: str  # "usuario" | "organizacao" | "nenhum"
+    repo: str
+    login: str | None = None
+    name: str | None = None
+    email: str | None = None
+    can_push: bool | None = None
+    saved_at: str | None = None
+
+
 class SlashCommandOut(BaseModel):
     """Comando ``/`` disponível (comando do Claude Code, de plugin ou skill)."""
 

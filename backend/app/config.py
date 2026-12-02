@@ -207,6 +207,15 @@ def build_sanitized_subprocess_env() -> dict[str, str]:
     else:
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
 
+    # GitHub do versionamento das missões: o token da pessoa vale para as sessões dela;
+    # sem ele, fica o ``MISSOES_GITHUB_TOKEN`` da org (secret do Cloud Run), se houver.
+    github = load_github_credentials()
+    if github:
+        env["MISSOES_GITHUB_TOKEN"] = github["token"]
+        if github.get("name") and github.get("email"):
+            env["MISSOES_GIT_NAME"] = github["name"]
+            env["MISSOES_GIT_EMAIL"] = github["email"]
+
     # O container (Cloud Run) roda como root, e o CLI recusa ``bypassPermissions``
     # (``--dangerously-skip-permissions``) para root fora de sandbox. O container já
     # é o sandbox, então avisamos o CLI; sem isso o modo "acesso total" falha ao abrir a sessão.
@@ -219,6 +228,50 @@ def _running_as_root() -> bool:
     """Indica se o processo roda com UID efetivo 0 (sempre ``False`` onde não há ``geteuid``)."""
     geteuid = getattr(os, "geteuid", None)
     return geteuid is not None and geteuid() == 0
+
+
+
+# --- GitHub do versionamento das missões (hooks dos plugins de missão) ---
+# Os plugins de missão (Produto, Design, Dev) versionam os artefatos no repositório
+# ``MISSOES_REPO`` com o token em ``MISSOES_GITHUB_TOKEN``. Cada pessoa pode salvar o
+# próprio token (commits no nome dela); fica em ``data/claude-users/<id>/github_token.json``
+# no modo multiusuário, como o token do Claude, e nunca entra no ``os.environ`` do processo.
+MISSOES_REPO = os.getenv("MISSOES_REPO", "letramentodigital/missoes-entreredes")
+
+
+def _github_token_path() -> Path:
+    base = _user_credentials_dir()
+    return base / "github_token.json" if base is not None else DATA_DIR / "github_token.json"
+
+
+def load_github_credentials() -> dict[str, Any] | None:
+    """Credencial do GitHub salva pelo usuário atual: ``{token, login, name, email, can_push, saved_at}``."""
+    path = _github_token_path()
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not str(data.get("token") or "").strip():
+        return None
+    return data
+
+
+def save_github_credentials(data: dict[str, Any] | None) -> None:
+    """Salva (ou remove, com ``None``) a credencial do GitHub do usuário atual."""
+    path = _github_token_path()
+    if not data:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:  # pragma: no cover - sistemas de arquivos sem permissão POSIX (GCS FUSE)
+        pass
+    os.replace(tmp, path)
 
 
 def ensure_directories() -> None:

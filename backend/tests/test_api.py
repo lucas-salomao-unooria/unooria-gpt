@@ -3779,3 +3779,34 @@ def test_conversa_ocupada_por_outra_pessoa(
             client.post("/api/chat/stream", json={"conversation_id": conv_id, "message": "oi"}).text
         )
         assert events[-1]["type"] == "done"
+
+
+def test_token_do_github_das_missoes(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import HTTPException
+
+    from app.services import github_credentials_service
+
+    monkeypatch.delenv("MISSOES_GITHUB_TOKEN", raising=False)
+    r = client.get("/api/auth/github")
+    assert r.status_code == 200
+    assert r.json()["configured"] is False and r.json()["source"] == "nenhum"
+
+    async def fake_validate(token: str) -> dict[str, Any]:
+        if token != "github_pat_bom":
+            raise HTTPException(status_code=400, detail="O GitHub recusou o token (inválido ou expirado).")
+        return {"login": "ana", "name": "Ana Souza", "email": "ana@x.org", "can_push": True}
+
+    monkeypatch.setattr(github_credentials_service, "_validate", fake_validate)
+    assert client.put("/api/auth/github", json={"token": "github_pat_ruim"}).status_code == 400
+    assert client.put("/api/auth/github", json={"token": "com espaço"}).status_code == 400
+
+    r = client.put("/api/auth/github", json={"token": " github_pat_bom "})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["configured"] is True and body["source"] == "usuario" and body["login"] == "ana"
+    assert "token" not in body
+    assert config.build_sanitized_subprocess_env()["MISSOES_GITHUB_TOKEN"] == "github_pat_bom"
+
+    r = client.delete("/api/auth/github")
+    assert r.status_code == 200 and r.json()["configured"] is False
+    assert config.load_github_credentials() is None
