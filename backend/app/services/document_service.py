@@ -16,6 +16,7 @@ from docx.oxml.text.paragraph import CT_P
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from fastapi import HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from markdownify import markdownify as html_to_markdown
 from pypdf import PdfReader
 
@@ -257,6 +258,34 @@ def get_document_detail(doc_id: str) -> DocumentDetail:
         extracted_text = extracted_path.read_text(encoding="utf-8", errors="replace")
 
     return DocumentDetail(**row, extracted_text=extracted_text)
+
+
+def get_document_raw(doc_id: str, download: int = 0) -> FileResponse:
+    """Serve o arquivo ORIGINAL do documento (PDF, Word, HTML, imagem...) para visualização ou download."""
+    row = database.get_document(doc_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Documento não encontrado.")
+    original = Path(row["original_path"]).resolve()
+    docs_root = config.DOCUMENTS_DIR.resolve()
+    if not original.is_relative_to(docs_root):
+        raise HTTPException(status_code=403, detail="Caminho do documento não permitido.")
+    if not original.is_file():
+        raise HTTPException(status_code=404, detail="Arquivo original do documento não encontrado.")
+
+    from app.services.artifact_service import classify_extension
+
+    _, _, mime_type, _ = classify_extension(row["filename"])
+    if Path(row["filename"]).suffix.lower() in {".md", ".markdown", ".txt"}:
+        mime_type = "text/plain; charset=utf-8"
+    safe_name = str(row["filename"]).replace('"', "")
+    headers = {
+        "Content-Disposition": f'{"attachment" if download else "inline"}; filename="{safe_name}"',
+        "X-Content-Type-Options": "nosniff",
+    }
+    if mime_type.startswith("text/html") or mime_type.startswith("image/svg"):
+        # HTML enviado por alguém roda isolado: sem acesso à sessão do app.
+        headers["Content-Security-Policy"] = "sandbox allow-scripts allow-popups allow-forms"
+    return FileResponse(path=str(original), media_type=mime_type, headers=headers)
 
 
 def delete_document(doc_id: str) -> bool:

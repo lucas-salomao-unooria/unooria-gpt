@@ -9,6 +9,7 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "docx-preview": "^0.4.1",
     "jose": "^6.2.18",
     "lucide-react": "^1.82.0",
     "next": "16.4.6",

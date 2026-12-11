@@ -1432,6 +1432,15 @@ export function getArtifactRawUrl(
   );
 }
 
+/** URL do arquivo ORIGINAL de um documento enviado (PDF, Word, HTML...), com o token. */
+export function getDocumentRawUrl(docId: string, download = false): string {
+  return appendAuthTokenToUrl(
+    `${API_BASE_URL}/api/documents/${encodeURIComponent(docId)}/raw${
+      download ? "?download=1" : ""
+    }`
+  );
+}
+
 // Organization
 export async function getOrganization(): Promise<OrganizationDetailOut> {
   return requestJson<OrganizationDetailOut>("/api/organization");

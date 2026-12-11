@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import { FilePreview } from "@/components/FilePreview";
 import remarkGfm from "remark-gfm";
 import {
   Check,
@@ -700,6 +701,16 @@ export function ArtifactPanel({
                 className="max-w-full max-h-full object-contain rounded-xl border border-[var(--border-subtle)] bg-white p-2 shadow-sm"
               />
             </div>
+          ) : activeType === "document" &&
+            (activeFilename || "").toLowerCase().endsWith(".docx") ? (
+            // Word como ele é (páginas, fontes, tabelas, imagens), não o texto extraído.
+            <FilePreview
+              key={`${selectedArtifactId}-${iframeKey}`}
+              src={getArtifactRawUrl(selectedArtifactId)}
+              downloadUrl={getArtifactRawUrl(selectedArtifactId, true)}
+              filename={activeFilename || activeTitle}
+              kind="docx"
+            />
           ) : activeType === "markdown" || activeType === "document" ? (
             <div className={`flex-1 overflow-y-auto ${fullscreen ? "px-6 py-8 md:px-12" : "p-6"}`}>
               {/* Em tela cheia o texto usa quase toda a largura (tabelas largas cabem sem rolar). */}

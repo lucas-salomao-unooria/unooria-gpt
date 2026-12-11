@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi.responses import FileResponse
 
 from app import database
 from app.schemas import DocumentDetail, DocumentMetadata
@@ -60,6 +61,19 @@ async def upload_document(
 async def get_document(doc_id: str) -> DocumentDetail:
     """Retorna os metadados e o texto extraído de um documento."""
     return document_service.get_document_detail(doc_id)
+
+
+@router.get("/{doc_id}/raw")
+async def get_document_raw(
+    doc_id: str,
+    download: int = Query(default=0),
+    current_user: dict[str, Any] = Depends(project_service.get_current_user),
+) -> FileResponse:
+    """Serve o arquivo original do documento, como foi enviado, para visualização inline ou download."""
+    row = database.get_document(doc_id)
+    if row and row.get("project_id"):
+        project_service.require_project_access(row["project_id"], current_user["id"])
+    return document_service.get_document_raw(doc_id, download=download)
 
 
 @router.delete("/{doc_id}")

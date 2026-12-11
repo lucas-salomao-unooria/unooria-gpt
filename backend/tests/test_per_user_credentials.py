@@ -274,6 +274,11 @@ def test_cada_conversa_tem_a_sua_pasta_de_missao(monkeypatch, tmp_path):
     agent_service._apply_missoes_env(env, conversation_id="c1", author={"name": "Beto", "email": "beto@x.org"})
     assert env["MISSOES_PASTA_TRABALHO"] == str(tmp_path / "ws" / "conversations" / "c1" / "missao")
     assert (env["MISSOES_GIT_NAME"], env["MISSOES_GIT_EMAIL"]) == ("Beto", "beto@x.org")
+    # plugin fabrica-de-missoes: clone e .docx na pasta da conversa, não no HOME do contêiner
+    fabrica = tmp_path / "ws" / "conversations" / "c1" / "fabrica-de-missoes"
+    assert env["FABRICA_MISSOES_DIR"] == str(fabrica / "repo")
+    assert env["FABRICA_COMPARTILHAR_DIR"] == str(fabrica / "compartilhar")
+    assert (env["FABRICA_GIT_NAME"], env["FABRICA_GIT_EMAIL"]) == ("Beto", "beto@x.org")
 
     # o autor do token do GitHub salvo vence o da plataforma
     env = {"MISSOES_GIT_NAME": "Ana Souza", "MISSOES_GIT_EMAIL": "ana@x.org"}
@@ -370,3 +375,37 @@ def test_git_do_agente_usa_o_token_do_github(monkeypatch, tmp_path):
     assert env["GH_TOKEN"] == "ghp_pessoal_fake"
     assert env["GIT_AUTHOR_EMAIL"] == "pessoa@example.com"
     assert "ghp_pessoal_fake" not in "".join(v for k, v in env.items() if k.startswith("GIT_CONFIG"))
+
+
+def test_snapshot_ve_so_o_que_mudou_no_clone_git(monkeypatch, tmp_path):
+    """O clone das missões não vira centenas de artefatos: entram só os arquivos alterados."""
+    import subprocess
+
+    from app.services import agent_service
+
+    ws = tmp_path / "ws"
+    monkeypatch.setattr(config, "AGENT_WORKSPACE_DIR", ws)
+    repo = ws / "conversations" / "c1" / "fabrica-de-missoes" / "repo"
+    (repo / "7ef" / "2b" / "produto").mkdir(parents=True)
+    (repo / "7ef" / "2b" / "livro-7ef-2b.md").write_text("livro", encoding="utf-8")
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@x.org"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "insumos"], check=True)
+    docx = ws / "conversations" / "c1" / "fabrica-de-missoes" / "compartilhar" / "7ef-2b" / "sintese.docx"
+    docx.parent.mkdir(parents=True)
+    docx.write_bytes(b"PK")
+
+    heads: dict = {}
+    before = agent_service._snapshot_workspace_files(heads)
+    assert str(docx.resolve()) in before
+    assert not any("livro-7ef-2b" in k for k in before)  # insumo intocado fica de fora
+    assert not any("/.git/" in k for k in before)
+
+    # rascunho novo, depois commitado no mesmo turno: aparece nas duas situações
+    artefato = repo / "7ef" / "2b" / "produto" / "01-analise-material-didatico.md"
+    artefato.write_text("# Análise", encoding="utf-8")
+    assert str(artefato.resolve()) in agent_service._snapshot_workspace_files(heads)
+    subprocess.run([*git, "add", str(artefato)], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "produto"], check=True)
+    assert str(artefato.resolve()) in agent_service._snapshot_workspace_files(heads)

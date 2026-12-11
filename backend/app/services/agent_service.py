@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import shutil
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -50,6 +52,7 @@ SESSION_APPROVED_TOOLS: dict[str, set[str]] = {}
 
 READ_ONLY_SAFE_TOOLS = ["Read", "Glob", "Grep", "Skill", "ToolSearch"]
 ASK_USER_QUESTION_TOOL = "AskUserQuestion"
+FILE_WRITE_TOOLS = ("Write", "Edit", "MultiEdit")
 # Uma pergunta espera mais que uma permissão: a pessoa pode precisar pensar.
 QUESTION_TIMEOUT_SECONDS = 1800.0
 ALL_TOOLS = [
@@ -321,6 +324,22 @@ def _build_prompt_with_documents(
     return "\n\n---\n\n".join(sections)
 
 
+# O CLI acha que está num terminal, onde Write/Edit mostram o arquivo à pessoa. Aqui
+# não: sem este aviso, skills que mandam "apresentar o artefato" pulam direto para a
+# pergunta final, e a pessoa decide sem ter visto o conteúdo.
+WEB_INTERFACE_GUIDANCE = """\
+# Interface do Unooria GPT
+Você está numa interface web de chat, não num terminal. A pessoa vê apenas:
+- o texto das suas respostas (Markdown renderizado);
+- os cards de pergunta da ferramenta AskUserQuestion;
+- os arquivos que você cria ou altera no workspace, que aparecem como artefatos abertos num painel ao lado.
+Ela NÃO vê a entrada nem a saída das ferramentas (Write, Edit, Bash, Read, scripts): um arquivo escrito com Write \
+não é exibido na conversa.
+Quando uma skill ou instrução pedir para apresentar um conteúdo na conversa (por exemplo, o artefato inteiro antes \
+de perguntar se deve salvar, modificar ou descartar), escreva esse conteúdo completo no texto da resposta, antes da \
+pergunta. Nunca diga "veja acima" ou "conforme apresentado" sem ter escrito o conteúdo no texto."""
+
+
 def _compose_system_prompt(
     *,
     project: dict[str, Any] | None = None,
@@ -333,14 +352,20 @@ def _compose_system_prompt(
     """
     system_prompt: dict[str, str] = {"type": "preset", "preset": "claude_code"}
     instructions = (project.get("instructions") or "").strip() if project else ""
-    if instructions:
-        system_prompt["append"] = instructions
+    system_prompt["append"] = (
+        f"{WEB_INTERFACE_GUIDANCE}\n\n{instructions}" if instructions else WEB_INTERFACE_GUIDANCE
+    )
     return system_prompt
 
 
 def missoes_workdir(conversation_id: str) -> Path:
     """Pasta da missão da conversa: o hook de versionamento baixa e sobe os artefatos daqui."""
     return config.AGENT_WORKSPACE_DIR / "conversations" / conversation_id / "missao"
+
+
+def fabrica_workdir(conversation_id: str) -> Path:
+    """Pasta do plugin fabrica-de-missoes na conversa: clone do repositório e .docx para compartilhar."""
+    return config.AGENT_WORKSPACE_DIR / "conversations" / conversation_id / "fabrica-de-missoes"
 
 
 def _apply_missoes_env(
@@ -357,12 +382,21 @@ def _apply_missoes_env(
     """
     if conversation_id:
         env["MISSOES_PASTA_TRABALHO"] = str(missoes_workdir(conversation_id))
+        # Plugin fabrica-de-missoes: por padrão ele clona e gera o .docx no HOME do
+        # contêiner, que some quando a instância reinicia e fica fora do workspace
+        # (não vira artefato). Aponta tudo para a pasta da conversa.
+        fabrica = fabrica_workdir(conversation_id)
+        env["FABRICA_MISSOES_DIR"] = str(fabrica / "repo")
+        env["FABRICA_COMPARTILHAR_DIR"] = str(fabrica / "compartilhar")
     if author and not env.get("MISSOES_GIT_NAME"):
         name = str(author.get("name") or "").strip()
         email = str(author.get("email") or "").strip()
         if name and email:
             env["MISSOES_GIT_NAME"] = name
             env["MISSOES_GIT_EMAIL"] = email
+    if env.get("MISSOES_GIT_NAME") and env.get("MISSOES_GIT_EMAIL"):
+        env.setdefault("FABRICA_GIT_NAME", env["MISSOES_GIT_NAME"])
+        env.setdefault("FABRICA_GIT_EMAIL", env["MISSOES_GIT_EMAIL"])
 
 
 def _build_agent_options(
@@ -427,23 +461,92 @@ def _is_resume_failure(exc: Exception) -> bool:
     return any(k in msg for k in keywords)
 
 
-def _snapshot_workspace_files() -> dict[str, tuple[int, int]]:
-    """Tira um snapshot ``{caminho_resolvido: (mtime_ns, size)}`` ignorando ``.claude/`` e ``*/documents/``."""
+# Pastas que nunca viram artefato e que custa caro varrer (o workspace fica no GCSFuse).
+_SNAPSHOT_PRUNE_DIRS = {".git", "node_modules", "__pycache__", ".venv", ".claude"}
+
+
+def _git_output(repo: Path, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _git_head(repo: Path) -> str | None:
+    out = _git_output(repo, "rev-parse", "HEAD")
+    return out.strip() if out else None
+
+
+def _git_changed_files(repo: Path, since_head: str | None) -> list[Path]:
+    """Arquivos alterados num repositório: não commitados e commitados desde ``since_head``."""
+    changed: list[Path] = []
+    status = _git_output(repo, "status", "--porcelain", "-z", "--untracked-files=all") or ""
+    entries = status.split("\0")
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        code, rel = entry[:2], entry[3:]
+        if code[0] in "RC":
+            idx += 1  # o campo seguinte é o caminho antigo
+        if "D" in code:
+            continue
+        changed.append(repo / rel)
+    if since_head:
+        diff = _git_output(repo, "diff", "--name-only", "-z", f"{since_head}..HEAD") or ""
+        changed.extend(repo / rel for rel in diff.split("\0") if rel)
+    return changed
+
+
+def _snapshot_workspace_files(
+    repo_heads: dict[str, str | None] | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Snapshot ``{caminho_resolvido: (mtime_ns, size)}`` dos arquivos do workspace.
+
+    Ignora ``.claude/``, ``*/documents/`` e pastas pesadas. Um repositório git (ex.: o
+    clone das missões) não é varrido inteiro: entram só os arquivos alterados, para o
+    clone não virar centenas de artefatos. ``repo_heads`` guarda o HEAD de cada
+    repositório na primeira vez que ele aparece, para pegar também o que foi
+    commitado durante o turno.
+    """
     root = config.AGENT_WORKSPACE_DIR
     if not root.is_dir():
         return {}
     snap: dict[str, tuple[int, int]] = {}
-    for entry in root.rglob("*"):
-        if not entry.is_file():
-            continue
-        resolved = entry.resolve()
-        if artifact_service._is_ignored_workspace_path(resolved):
-            continue
+
+    def _add(path: Path) -> None:
         try:
+            resolved = path.resolve()
+            if not resolved.is_file() or artifact_service._is_ignored_workspace_path(resolved):
+                return
             st = resolved.stat()
-            snap[str(resolved)] = (st.st_mtime_ns, st.st_size)
         except OSError:
+            return
+        snap[str(resolved)] = (st.st_mtime_ns, st.st_size)
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        if current != root and (".git" in dirnames or ".git" in filenames):
+            key = str(current)
+            heads = repo_heads if repo_heads is not None else {}
+            if key not in heads:
+                heads[key] = _git_head(current)
+            for changed in _git_changed_files(current, heads.get(key)):
+                _add(changed)
+            dirnames[:] = []
             continue
+        dirnames[:] = [d for d in dirnames if d not in _SNAPSHOT_PRUNE_DIRS]
+        for name in filenames:
+            _add(current / name)
     return snap
 
 
@@ -678,8 +781,71 @@ async def _stream_chat_turn(
     pending_write_paths: list[str] = []
     observed_session_id: str | None = resume_session_id
 
-    before_snapshot = _snapshot_workspace_files()
+    # Id da resposta já no início: artefatos podem ser emitidos no meio do turno.
+    assistant_msg_id = uuid.uuid4().hex
+    repo_heads: dict[str, str | None] = {}
+    artifact_baseline = await asyncio.to_thread(_snapshot_workspace_files, repo_heads)
+    registered_artifact_meta: dict[str, tuple[int, int]] = {}
     event_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    def _collect_new_artifacts(full_scan: bool = True) -> list[Any]:
+        """Registra os arquivos criados/alterados desde a última coleta e devolve os novos artefatos.
+
+        Roda no meio do turno (antes de cada pergunta ou permissão, e a cada Write/Edit)
+        para que a pessoa veja o artefato antes de decidir, e no fim do turno.
+        """
+        nonlocal artifact_baseline
+        candidates: list[Path] = []
+        seen: set[str] = set()
+        for raw_fp in list(pending_write_paths):
+            resolved = artifact_service._resolve_candidate_path(raw_fp)
+            if str(resolved) not in seen:
+                seen.add(str(resolved))
+                candidates.append(resolved)
+        if full_scan:
+            current = _snapshot_workspace_files(repo_heads)
+            for path_str, meta in current.items():
+                if artifact_baseline.get(path_str) != meta and path_str not in seen:
+                    seen.add(path_str)
+                    candidates.append(Path(path_str))
+            artifact_baseline = current
+
+        new_artifacts: list[Any] = []
+        for candidate in candidates:
+            try:
+                if not candidate.is_file():
+                    continue
+                if not artifact_service.is_path_allowed(candidate):
+                    continue
+                if artifact_service._is_ignored_workspace_path(candidate):
+                    continue
+                st = candidate.stat()
+            except OSError:
+                continue
+            meta = (st.st_mtime_ns, st.st_size)
+            if registered_artifact_meta.get(str(candidate)) == meta:
+                continue
+            art = artifact_service.register_artifact_from_file(
+                candidate,
+                conversation_id=conv_id,
+                project_id=effective_project_id,
+                message_id=assistant_msg_id,
+            )
+            registered_artifact_meta[str(candidate)] = meta
+            new_artifacts.append(art)
+        return new_artifacts
+
+    async def _emit_new_artifacts(full_scan: bool = True) -> None:
+        """Coleta artefatos novos e os envia à interface no meio do turno."""
+        try:
+            arts = await asyncio.to_thread(_collect_new_artifacts, full_scan)
+        except Exception:
+            logger.exception("Falha ao coletar artefatos no meio do turno")
+            return
+        for art in arts:
+            await event_queue.put(
+                _sse_event("artifact", {"artifact": art.model_dump(), "conversation_id": conv_id})
+            )
 
     async def _ask_user_question(
         tool_input: dict[str, Any],
@@ -692,6 +858,7 @@ async def _stream_chat_turn(
             "tool_name": ASK_USER_QUESTION_TOOL,
             "future": fut,
         }
+        await _emit_new_artifacts()
         await _register_shared_decision(request_id, conv_id)
         await event_queue.put(
             _sse_event(
@@ -794,6 +961,7 @@ async def _stream_chat_turn(
             "tool_name": tool_name,
             "future": fut,
         }
+        await _emit_new_artifacts()
         await _register_shared_decision(request_id, conv_id)
 
         await event_queue.put(
@@ -1021,7 +1189,7 @@ async def _stream_chat_turn(
                                         )
                                     )
                             elif isinstance(block, ToolUseBlock):
-                                if block.name in ("Write", "Edit") and isinstance(block.input, dict):
+                                if block.name in FILE_WRITE_TOOLS and isinstance(block.input, dict):
                                     fp = block.input.get("file_path")
                                     if isinstance(fp, str) and fp.strip():
                                         pending_write_paths.append(fp.strip())
@@ -1071,6 +1239,13 @@ async def _stream_chat_turn(
                                             },
                                         )
                                     )
+                                    # Arquivo escrito pelo Claude aparece já, sem esperar o fim do turno.
+                                    if (
+                                        entry is not None
+                                        and entry.get("name") in FILE_WRITE_TOOLS
+                                        and not block.is_error
+                                    ):
+                                        await _emit_new_artifacts(full_scan=False)
 
                     elif isinstance(sdk_msg, SystemMessage):
                         if sdk_msg.subtype == "init" and isinstance(sdk_msg.data, dict):
@@ -1172,7 +1347,6 @@ async def _stream_chat_turn(
 
     assistant_content = "".join(full_text_parts)
     assistant_thinking = "".join(full_thinking_parts)
-    assistant_msg_id = uuid.uuid4().hex
     database.add_message(
         msg_id=assistant_msg_id,
         conversation_id=conv_id,
@@ -1182,37 +1356,9 @@ async def _stream_chat_turn(
         tool_calls=tool_calls,
     )
 
-    # 5. Registrar artefatos produzidos via Write/Edit ou diff no workspace
-    after_snapshot = _snapshot_workspace_files()
-    candidate_paths: list[Path] = []
-    seen_resolved: set[str] = set()
-
-    for raw_fp in pending_write_paths:
-        resolved = artifact_service._resolve_candidate_path(raw_fp)
-        key = str(resolved)
-        if key not in seen_resolved:
-            seen_resolved.add(key)
-            candidate_paths.append(resolved)
-
-    for path_str, meta in after_snapshot.items():
-        if path_str not in before_snapshot or before_snapshot[path_str] != meta:
-            if path_str not in seen_resolved:
-                seen_resolved.add(path_str)
-                candidate_paths.append(Path(path_str))
-
-    for candidate in candidate_paths:
-        if not candidate.is_file():
-            continue
-        if not artifact_service.is_path_allowed(candidate):
-            continue
-        if artifact_service._is_ignored_workspace_path(candidate):
-            continue
-        art = artifact_service.register_artifact_from_file(
-            candidate,
-            conversation_id=conv_id,
-            project_id=effective_project_id,
-            message_id=assistant_msg_id,
-        )
+    # 5. Registrar artefatos produzidos via Write/Edit ou diff no workspace (os que
+    # ainda não foram enviados no meio do turno)
+    for art in _collect_new_artifacts():
         yield _sse_event(
             "artifact",
             {"artifact": art.model_dump(), "conversation_id": conv_id},

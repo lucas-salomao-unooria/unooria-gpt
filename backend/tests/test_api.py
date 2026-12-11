@@ -197,6 +197,21 @@ def test_documents_upload_all_formats_and_crud(client: TestClient) -> None:
     assert r_docx.status_code == 201
     docx_detail = client.get(f"/api/documents/{r_docx.json()['id']}").json()
     assert "# Plano de Missão" in docx_detail["extracted_text"]
+
+    # Arquivo original, como foi enviado (para o visualizador)
+    raw_docx = client.get(f"/api/documents/{r_docx.json()['id']}/raw")
+    assert raw_docx.status_code == 200
+    assert raw_docx.content == _make_docx_bytes()
+    assert raw_docx.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    assert raw_docx.headers["content-disposition"].startswith("inline")
+    raw_html = client.get(f"/api/documents/{r_html.json()['id']}/raw?download=1")
+    assert raw_html.status_code == 200
+    assert "<script>alert(1)</script>" in raw_html.text
+    assert raw_html.headers["content-disposition"].startswith("attachment")
+    assert "sandbox" in raw_html.headers["content-security-policy"]
+    assert client.get("/api/documents/inexistente/raw").status_code == 404
     assert "## Cronograma" in docx_detail["extracted_text"]
     assert "| Fase | Status |" in docx_detail["extracted_text"]
     assert "| Descoberta | Concluída |" in docx_detail["extracted_text"]
@@ -1505,6 +1520,86 @@ async def test_ask_user_question_collects_answers_from_ui(
         assert database.fetch_pending_decision(e["request"]["id"]) is None
 
 
+@pytest.mark.asyncio
+async def test_artefato_aparece_antes_da_pergunta(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skill que grava o artefato e pergunta "salvar?": o artefato chega à tela antes do card."""
+    import httpx
+    from claude_agent_sdk.types import ToolPermissionContext
+
+    async def fake_auth_status() -> AuthStatusResponse:
+        return AuthStatusResponse(logged_in=True, auth_method="claude.ai", cli_available=True)
+
+    monkeypatch.setattr(auth_service, "get_auth_status", fake_auth_status)
+    conv_id = client.post("/api/conversations", json={"title": "Missão"}).json()["id"]
+    agent_service.PENDING_PERMISSIONS.clear()
+
+    class FakeSkillSDKClient:
+        def __init__(self, options: Any = None, **kwargs: Any) -> None:
+            self.options = options
+
+        async def __aenter__(self) -> "FakeSkillSDKClient":
+            return self
+
+        async def __aexit__(self, *exc: Any) -> bool:
+            return False
+
+        async def query(self, prompt: str, session_id: str = "default") -> None:
+            return None
+
+        async def receive_response(self):
+            # um script da skill grava o .md (no clone) e o .docx (compartilhar)
+            env = self.options.env
+            md = Path(env["FABRICA_MISSOES_DIR"]) / "7ef" / "2b" / "produto" / "04-sintese-pedagogica.md"
+            md.parent.mkdir(parents=True, exist_ok=True)
+            md.write_text("# Síntese", encoding="utf-8")
+            docx = Path(env["FABRICA_COMPARTILHAR_DIR"]) / "7ef-2b" / "sintese-pedagogica-7ef-2b.docx"
+            docx.parent.mkdir(parents=True, exist_ok=True)
+            docx.write_bytes(_make_docx_bytes())
+            await self.options.can_use_tool(
+                "AskUserQuestion",
+                {"questions": [{"question": "Salvar?", "header": "Síntese", "options": [{"label": "Salvar"}]}]},
+                ToolPermissionContext(),
+            )
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=5,
+                duration_api_ms=2,
+                is_error=False,
+                num_turns=1,
+                session_id="sess-skill-1",
+                result="Ok.",
+            )
+
+        async def interrupt(self) -> None:
+            return None
+
+    monkeypatch.setattr(agent_service, "ClaudeSDKClient", FakeSkillSDKClient)
+
+    observed: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=dict(client.headers)
+    ) as async_client:
+        async for raw_sse in agent_service.stream_chat(conversation_id=conv_id, message="Consolide."):
+            for ev in _parse_sse_lines(raw_sse):
+                observed.append(ev)
+                if ev["type"] == "permission_request":
+                    await async_client.post(
+                        f"/api/chat/permissions/{ev['request']['id']}",
+                        json={"decision": "answer", "answers": {"Salvar?": "Salvar"}},
+                    )
+
+    types = [e["type"] for e in observed]
+    first_question = types.index("permission_request")
+    before = [e["artifact"]["filename"] for e in observed[:first_question] if e["type"] == "artifact"]
+    assert sorted(before) == ["04-sintese-pedagogica.md", "sintese-pedagogica-7ef-2b.docx"]
+    # sem duplicar no fim do turno
+    assert len([e for e in observed if e["type"] == "artifact"]) == 2
+    assert all(e["artifact"]["message_id"] == observed[-1]["message_id"] for e in observed if e["type"] == "artifact")
+
+
 def test_import_workspace_skills_to_store_and_registry_updated(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -1633,10 +1728,14 @@ def test_free_model_uses_claude_code_preset_without_project_instructions(
     events = _parse_sse_lines(res.text)
     assert events[-1]["type"] == "done"
     assert len(captured_options) == 1
-    assert captured_options[0].system_prompt == {"type": "preset", "preset": "claude_code"}
+    assert captured_options[0].system_prompt == {
+        "type": "preset",
+        "preset": "claude_code",
+        "append": agent_service.WEB_INTERFACE_GUIDANCE,
+    }
     assert captured_options[0].setting_sources == ["user", "project"]
 
-    # Projeto com instruções vazias também usa só o preset
+    # Projeto com instruções vazias: só o preset e o aviso da interface web
     r_proj = client.post(
         "/api/projects",
         json={"name": "Projeto Sem Instruções", "instructions": "   "},
@@ -1649,7 +1748,11 @@ def test_free_model_uses_claude_code_preset_without_project_instructions(
         json={"project_id": proj_id, "message": "Teste sem instruções.", "permission_mode": "dontAsk"},
     )
     assert res2.status_code == 200
-    assert captured_options[1].system_prompt == {"type": "preset", "preset": "claude_code"}
+    assert captured_options[1].system_prompt == {
+        "type": "preset",
+        "preset": "claude_code",
+        "append": agent_service.WEB_INTERFACE_GUIDANCE,
+    }
 
 
 def test_mcp_custom_crud_import_json_and_sdk_injection(

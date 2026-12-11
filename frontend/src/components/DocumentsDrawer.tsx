@@ -6,6 +6,8 @@ import remarkGfm from "remark-gfm";
 import {
   Check,
   Copy,
+  Download,
+  ExternalLink,
   Eye,
   FileText,
   Loader2,
@@ -18,8 +20,10 @@ import {
 import {
   deleteDocument,
   getDocumentDetail,
+  getDocumentRawUrl,
   uploadDocuments,
 } from "@/lib/api";
+import { FilePreview } from "@/components/FilePreview";
 import {
   ACCEPTED_DOCUMENT_ACCEPT,
   formatBytes,
@@ -53,7 +57,8 @@ export function DocumentsDrawer({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [selectedDoc, setSelectedDoc] = useState<DocumentDetailOut | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [viewRaw, setViewRaw] = useState(false);
+  // "original": o arquivo como foi enviado; "extracted": o Markdown que o Claude lê.
+  const [view, setView] = useState<"original" | "extracted" | "raw">("original");
   const [copied, setCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -167,7 +172,7 @@ export function DocumentsDrawer({
       onClick={handleClose}
     >
       <div
-        className="w-full max-w-3xl h-full bg-[var(--bg-elevated)] border-l border-[var(--border-subtle)] shadow-2xl flex flex-col"
+        className="w-full max-w-6xl h-full bg-[var(--bg-elevated)] border-l border-[var(--border-subtle)] shadow-2xl flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -364,11 +369,11 @@ export function DocumentsDrawer({
             {loadingDetail ? (
               <div className="flex-1 flex items-center justify-center text-sm text-[var(--text-secondary)] gap-2">
                 <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
-                Carregando Markdown extraído...
+                Carregando documento...
               </div>
             ) : selectedDoc ? (
               <>
-                <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
                   <div className="min-w-0">
                     <div className="text-sm font-semibold text-[var(--text-primary)] truncate">
                       {selectedDoc.filename}
@@ -378,14 +383,52 @@ export function DocumentsDrawer({
                       extraídos
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setViewRaw((v) => !v)}
-                      className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  <div className="flex items-center gap-2 flex-wrap justify-end">
+                    <div
+                      role="tablist"
+                      aria-label="Modo de visualização"
+                      className="inline-flex rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5"
                     >
-                      {viewRaw ? "Ver formatado" : "Ver bruto"}
-                    </button>
+                      {(
+                        [
+                          ["original", "Original"],
+                          ["extracted", "Texto extraído"],
+                          ["raw", "Markdown bruto"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          role="tab"
+                          aria-selected={view === key}
+                          onClick={() => setView(key)}
+                          className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                            view === key
+                              ? "bg-[var(--accent)] text-white dark:text-[var(--brand-navy)]"
+                              : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <a
+                      href={getDocumentRawUrl(selectedDoc.id)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Abrir em nova guia"
+                      className="inline-flex items-center justify-center w-7 h-7 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                    <a
+                      href={getDocumentRawUrl(selectedDoc.id, true)}
+                      download={selectedDoc.filename}
+                      title="Baixar original"
+                      className="inline-flex items-center justify-center w-7 h-7 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </a>
                     <button
                       type="button"
                       onClick={handleCopyText}
@@ -401,19 +444,29 @@ export function DocumentsDrawer({
                   </div>
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-5">
-                  {viewRaw ? (
-                    <pre className="font-mono text-xs whitespace-pre-wrap break-words text-[var(--text-primary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-2xl p-4">
-                      {selectedDoc.extracted_text}
-                    </pre>
-                  ) : (
-                    <div className="markdown-body">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                {view === "original" ? (
+                  <div className="flex-1 min-h-0 flex flex-col">
+                    <FilePreview
+                      src={getDocumentRawUrl(selectedDoc.id)}
+                      downloadUrl={getDocumentRawUrl(selectedDoc.id, true)}
+                      filename={selectedDoc.filename}
+                    />
+                  </div>
+                ) : (
+                  <div className="flex-1 overflow-y-auto p-5">
+                    {view === "raw" ? (
+                      <pre className="font-mono text-xs whitespace-pre-wrap break-words text-[var(--text-primary)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-2xl p-4">
                         {selectedDoc.extracted_text}
-                      </ReactMarkdown>
-                    </div>
-                  )}
-                </div>
+                      </pre>
+                    ) : (
+                      <div className="markdown-body">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                          {selectedDoc.extracted_text}
+                        </ReactMarkdown>
+                      </div>
+                    )}
+                  </div>
+                )}
               </>
             ) : (
               <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-[var(--text-secondary)]">
@@ -422,8 +475,8 @@ export function DocumentsDrawer({
                   Selecione um documento ao lado
                 </p>
                 <p className="text-xs mt-1 max-w-xs">
-                  Você pode inspecionar o Markdown extraído completo antes ou
-                  depois de anexá-lo à conversa.
+                  Veja o arquivo como ele é (PDF, Word, HTML) ou o texto que o
+                  Claude lê, antes ou depois de anexá-lo à conversa.
                 </p>
               </div>
             )}
