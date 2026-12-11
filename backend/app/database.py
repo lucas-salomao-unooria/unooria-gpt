@@ -467,6 +467,18 @@ _DDL_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_session_transcripts_conv ON session_transcripts(conversation_id)",
+    # Pedidos de permissão / perguntas à espera de decisão. A decisão pode chegar
+    # a outra instância do backend (Cloud Run); ela grava aqui e a instância que
+    # segura o turno lê. ``decision`` fica NULL até alguém responder.
+    """
+    CREATE TABLE IF NOT EXISTS pending_tool_decisions (
+        request_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        decision TEXT,
+        payload TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
 )
 
 
@@ -2877,3 +2889,48 @@ def release_conversation_lock(conv_id: str, token: str) -> None:
             "WHERE id = ? AND busy_token = ?",
             (conv_id, token),
         )
+
+
+# --- Decisões de permissão/pergunta entre instâncias ------------------------------
+
+
+def register_pending_decision(request_id: str, conversation_id: str) -> None:
+    """Registra um pedido aberto para que qualquer instância possa respondê-lo."""
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO pending_tool_decisions (request_id, conversation_id, created_at) VALUES (?, ?, ?)",
+            (request_id, conversation_id, utc_now_iso()),
+        )
+
+
+def submit_pending_decision(request_id: str, payload: dict[str, Any]) -> bool:
+    """Grava a decisão de um pedido ainda aberto. Retorna False se não existe ou já foi decidido."""
+    with get_connection() as conn:
+        cur = conn.execute(
+            "UPDATE pending_tool_decisions SET decision = ?, payload = ? "
+            "WHERE request_id = ? AND decision IS NULL",
+            (str(payload.get("decision") or "deny"), json.dumps(payload, ensure_ascii=False), request_id),
+        )
+        return cur.rowcount == 1
+
+
+def fetch_pending_decision(request_id: str) -> dict[str, Any] | None:
+    """Devolve a decisão gravada por outra instância, ou None se ainda não houve."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT payload FROM pending_tool_decisions WHERE request_id = ? AND decision IS NOT NULL",
+            (request_id,),
+        ).fetchone()
+    if row is None or not row["payload"]:
+        return None
+    try:
+        data = json.loads(row["payload"])
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def delete_pending_decision(request_id: str) -> None:
+    """Remove o pedido depois que o turno o consumiu (ou desistiu dele)."""
+    with get_connection() as conn:
+        conn.execute("DELETE FROM pending_tool_decisions WHERE request_id = ?", (request_id,))
