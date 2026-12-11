@@ -49,6 +49,9 @@ PENDING_PERMISSIONS: dict[str, dict[str, Any]] = {}
 SESSION_APPROVED_TOOLS: dict[str, set[str]] = {}
 
 READ_ONLY_SAFE_TOOLS = ["Read", "Glob", "Grep", "Skill", "ToolSearch"]
+ASK_USER_QUESTION_TOOL = "AskUserQuestion"
+# Uma pergunta espera mais que uma permissão: a pessoa pode precisar pensar.
+QUESTION_TIMEOUT_SECONDS = 1800.0
 ALL_TOOLS = [
     "Read",
     "Write",
@@ -101,16 +104,44 @@ def resolve_permission(
     request_id: str,
     decision: str,
     message: str | None = None,
+    answers: dict[str, str] | None = None,
 ) -> bool:
-    """Resolve uma solicitação pendente de permissão de ferramenta."""
+    """Resolve uma solicitação pendente de permissão (ou pergunta ``AskUserQuestion``)."""
     entry = PENDING_PERMISSIONS.get(request_id)
     if not entry:
         return False
     fut = entry.get("future")
     if fut is None or fut.done():
         return False
-    _resolve_future_threadsafe(fut, {"decision": decision, "message": message})
+    _resolve_future_threadsafe(
+        fut, {"decision": decision, "message": message, "answers": answers}
+    )
     return True
+
+
+def _normalize_question_answers(
+    tool_input: dict[str, Any],
+    raw_answers: Any,
+) -> dict[str, str]:
+    """Mantém só respostas não vazias para perguntas que existem no ``AskUserQuestion``.
+
+    O CLI espera ``answers`` como ``{texto_da_pergunta: resposta}``; em múltipla
+    escolha, os rótulos vêm separados por vírgula.
+    """
+    if not isinstance(raw_answers, dict):
+        return {}
+    questions = tool_input.get("questions") if isinstance(tool_input, dict) else None
+    known = {
+        str(q.get("question"))
+        for q in (questions or [])
+        if isinstance(q, dict) and q.get("question")
+    }
+    result: dict[str, str] = {}
+    for key, value in raw_answers.items():
+        text = str(value).strip() if value is not None else ""
+        if text and (not known or str(key) in known):
+            result[str(key)] = text
+    return result
 
 
 async def stop_conversation(conv_id: str) -> bool:
@@ -596,12 +627,91 @@ async def _stream_chat_turn(
     before_snapshot = _snapshot_workspace_files()
     event_queue: asyncio.Queue[str | None] = asyncio.Queue()
 
+    async def _ask_user_question(
+        tool_input: dict[str, Any],
+    ) -> PermissionResultAllow | PermissionResultDeny:
+        """Envia as perguntas do ``AskUserQuestion`` à interface e devolve as respostas ao CLI."""
+        request_id = uuid.uuid4().hex
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        PENDING_PERMISSIONS[request_id] = {
+            "conversation_id": conv_id,
+            "tool_name": ASK_USER_QUESTION_TOOL,
+            "future": fut,
+        }
+        await event_queue.put(
+            _sse_event(
+                "permission_request",
+                {
+                    "request": {
+                        "id": request_id,
+                        "conversation_id": conv_id,
+                        "tool_name": ASK_USER_QUESTION_TOOL,
+                        "tool_input": tool_input,
+                        "title": "Claude tem uma pergunta",
+                        "suggestions": [],
+                    }
+                },
+            )
+        )
+        try:
+            decision_payload = await asyncio.wait_for(fut, timeout=QUESTION_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            decision_payload = {
+                "decision": "deny",
+                "message": "O usuário não respondeu à pergunta a tempo.",
+            }
+        finally:
+            PENDING_PERMISSIONS.pop(request_id, None)
+
+        answers = _normalize_question_answers(tool_input, decision_payload.get("answers"))
+        if decision_payload.get("decision") == "answer" and answers:
+            await event_queue.put(
+                _sse_event(
+                    "permission_resolved",
+                    {
+                        "request_id": request_id,
+                        "conversation_id": conv_id,
+                        "tool_name": ASK_USER_QUESTION_TOOL,
+                        "decision": "answer",
+                        "answers": answers,
+                    },
+                )
+            )
+            return PermissionResultAllow(
+                behavior="allow",
+                updated_input={**tool_input, "answers": answers},
+            )
+
+        deny_msg = str(
+            decision_payload.get("message")
+            or "O usuário preferiu não responder à pergunta. Siga sem essa informação ou pergunte no chat."
+        )
+        await event_queue.put(
+            _sse_event(
+                "permission_resolved",
+                {
+                    "request_id": request_id,
+                    "conversation_id": conv_id,
+                    "tool_name": ASK_USER_QUESTION_TOOL,
+                    "decision": "deny",
+                    "message": deny_msg,
+                },
+            )
+        )
+        return PermissionResultDeny(behavior="deny", message=deny_msg)
+
     async def can_use_tool_callback(
         tool_name: str,
         tool_input: dict[str, Any],
         context: ToolPermissionContext,
     ) -> PermissionResultAllow | PermissionResultDeny:
         nonlocal effective_permission_mode
+
+        # Pergunta do Claude ao usuário: não é permissão, é coleta de resposta.
+        # Vale em qualquer modo (inclusive Acesso Total), pois o CLI headless
+        # não tem terminal para perguntar.
+        if tool_name == ASK_USER_QUESTION_TOOL:
+            return await _ask_user_question(tool_input)
 
         if effective_permission_mode == "bypassPermissions":
             return PermissionResultAllow(behavior="allow")

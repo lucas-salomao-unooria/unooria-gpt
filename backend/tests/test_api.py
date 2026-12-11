@@ -1361,6 +1361,137 @@ async def test_interactive_permissions_sse_and_decisions(
     assert conv_after["permission_mode"] == "bypassPermissions"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permission_mode", ["default", "bypassPermissions"])
+async def test_ask_user_question_collects_answers_from_ui(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    permission_mode: str,
+) -> None:
+    """AskUserQuestion vira um pedido de resposta na interface (até no Acesso Total) e as respostas voltam ao CLI."""
+    import httpx
+    from claude_agent_sdk.types import (
+        PermissionResultAllow,
+        PermissionResultDeny,
+        ToolPermissionContext,
+    )
+
+    async def fake_auth_status() -> AuthStatusResponse:
+        return AuthStatusResponse(logged_in=True, auth_method="claude.ai", cli_available=True)
+
+    monkeypatch.setattr(auth_service, "get_auth_status", fake_auth_status)
+
+    r_conv = client.post(
+        "/api/conversations",
+        json={"title": "Teste Pergunta", "permission_mode": permission_mode},
+    )
+    assert r_conv.status_code == 201
+    conv_id = r_conv.json()["id"]
+    agent_service.PENDING_PERMISSIONS.clear()
+
+    questions = [
+        {
+            "question": "Qual cor você prefere?",
+            "header": "Cor",
+            "multiSelect": False,
+            "options": [
+                {"label": "Azul", "description": "Frio"},
+                {"label": "Vermelho", "description": "Quente"},
+            ],
+        },
+        {
+            "question": "Quais frutas?",
+            "header": "Frutas",
+            "multiSelect": True,
+            "options": [
+                {"label": "Maçã", "description": ""},
+                {"label": "Uva", "description": ""},
+            ],
+        },
+    ]
+    callback_results: list[Any] = []
+
+    class FakeQuestionSDKClient:
+        def __init__(self, options: Any = None, **kwargs: Any) -> None:
+            self.options = options
+
+        async def __aenter__(self) -> "FakeQuestionSDKClient":
+            return self
+
+        async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+            return False
+
+        async def query(self, prompt: str, session_id: str = "default") -> None:
+            return None
+
+        async def receive_response(self):
+            can_use = self.options.can_use_tool
+            callback_results.append(
+                await can_use("AskUserQuestion", {"questions": questions}, ToolPermissionContext())
+            )
+            callback_results.append(
+                await can_use("AskUserQuestion", {"questions": questions[:1]}, ToolPermissionContext())
+            )
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=5,
+                duration_api_ms=2,
+                is_error=False,
+                num_turns=1,
+                session_id="sess-ask-1",
+                result="Ok.",
+            )
+
+        async def interrupt(self) -> None:
+            return None
+
+    monkeypatch.setattr(agent_service, "ClaudeSDKClient", FakeQuestionSDKClient)
+
+    replies = [
+        {
+            "decision": "answer",
+            "answers": {
+                "Qual cor você prefere?": "Verde-água",
+                "Quais frutas?": "Maçã, Uva",
+                "Pergunta inventada": "ignorar",
+            },
+        },
+        {"decision": "deny"},
+    ]
+    observed: list[dict[str, Any]] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers=dict(client.headers),
+    ) as async_client:
+        async for raw_sse in agent_service.stream_chat(conversation_id=conv_id, message="Pergunte."):
+            for ev in _parse_sse_lines(raw_sse):
+                observed.append(ev)
+                if ev["type"] == "permission_request":
+                    res = await async_client.post(
+                        f"/api/chat/permissions/{ev['request']['id']}",
+                        json=replies.pop(0),
+                    )
+                    assert res.status_code == 200
+
+    requests = [e for e in observed if e["type"] == "permission_request"]
+    assert [e["request"]["tool_name"] for e in requests] == ["AskUserQuestion", "AskUserQuestion"]
+    assert requests[0]["request"]["tool_input"]["questions"][0]["header"] == "Cor"
+
+    resolved = [e for e in observed if e["type"] == "permission_resolved"]
+    assert [e["decision"] for e in resolved] == ["answer", "deny"]
+    assert resolved[0]["answers"] == {
+        "Qual cor você prefere?": "Verde-água",
+        "Quais frutas?": "Maçã, Uva",
+    }
+
+    answered, declined = callback_results
+    assert isinstance(answered, PermissionResultAllow)
+    assert answered.updated_input["answers"] == resolved[0]["answers"]
+    assert answered.updated_input["questions"] == questions
+    assert isinstance(declined, PermissionResultDeny)
+
+
 def test_import_workspace_skills_to_store_and_registry_updated(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

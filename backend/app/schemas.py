@@ -227,8 +227,10 @@ class ChatStopResponse(BaseModel):
 
 
 class PermissionDecisionRequest(BaseModel):
-    decision: Literal["allow_once", "allow_session", "allow_all_edits", "bypass_all", "deny"]
+    decision: Literal["allow_once", "allow_session", "allow_all_edits", "bypass_all", "deny", "answer"]
     message: str | None = None
+    # Respostas do AskUserQuestion (decision="answer"): {texto_da_pergunta: resposta}.
+    answers: dict[str, str] | None = None
 
 
 class PermissionDecisionResponse(BaseModel):

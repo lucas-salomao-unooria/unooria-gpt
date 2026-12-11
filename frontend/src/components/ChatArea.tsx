@@ -59,7 +59,8 @@ interface ChatAreaProps {
   onResolvePermission?: (
     requestId: string,
     decision: PermissionDecision,
-    message?: string
+    message?: string,
+    answers?: Record<string, string>
   ) => Promise<void>;
 }
 

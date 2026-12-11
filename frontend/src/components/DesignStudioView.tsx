@@ -2162,6 +2162,7 @@ export function DesignStudioView({
                           ...r,
                           status: event.decision === "deny" ? "denied" : "allowed",
                           resolvedDecision: event.decision,
+                          answers: event.answers ?? r.answers,
                         }
                       : r
                   )
@@ -2340,11 +2341,13 @@ export function DesignStudioView({
   const handleResolveStudioPermission = async (
     requestId: string,
     decision: PermissionDecision,
-    message?: string
+    message?: string,
+    answers?: Record<string, string>
   ) => {
     const res = await resolvePermission(requestId, {
       decision,
       message: message?.trim() ? message.trim() : null,
+      answers: answers ?? null,
     });
     setPermissionRequests((prev) =>
       prev.map((req) =>
@@ -2353,6 +2356,7 @@ export function DesignStudioView({
               ...req,
               status: res.decision === "deny" ? "denied" : "allowed",
               resolvedDecision: res.decision,
+              answers: answers ?? req.answers,
             }
           : req
       )

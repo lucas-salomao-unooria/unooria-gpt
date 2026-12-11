@@ -223,7 +223,21 @@ export type PermissionDecision =
   | "allow_session"
   | "allow_all_edits"
   | "bypass_all"
-  | "deny";
+  | "deny"
+  // Resposta às perguntas do AskUserQuestion
+  | "answer";
+
+export interface AskUserQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface AskUserQuestionItem {
+  question: string;
+  header?: string;
+  multiSelect?: boolean;
+  options: AskUserQuestionOption[];
+}
 
 export interface PermissionRequestItem {
   id: string;
@@ -238,6 +252,8 @@ export interface PermissionRequestItem {
   suggestions?: Record<string, unknown>[];
   status?: "pending" | "allowed" | "denied";
   resolvedDecision?: string;
+  /** Respostas dadas a um AskUserQuestion: {texto_da_pergunta: resposta}. */
+  answers?: Record<string, string>;
 }
 
 export interface ConversationSummary {
@@ -286,6 +302,7 @@ export type ChatStreamEvent =
       request_id: string;
       decision: string;
       new_permission_mode?: PermissionMode | null;
+      answers?: Record<string, string>;
     }
   | { type: "registry_updated"; skills_imported: string[] }
   | { type: "artifact"; artifact: ArtifactOut }
