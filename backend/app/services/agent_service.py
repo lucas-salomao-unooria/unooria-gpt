@@ -107,16 +107,70 @@ def resolve_permission(
     answers: dict[str, str] | None = None,
 ) -> bool:
     """Resolve uma solicitação pendente de permissão (ou pergunta ``AskUserQuestion``)."""
+    payload = {"decision": decision, "message": message, "answers": answers}
     entry = PENDING_PERMISSIONS.get(request_id)
     if not entry:
-        return False
+        # O turno pode estar em outra instância: a decisão vai pelo banco.
+        try:
+            return database.submit_pending_decision(request_id, payload)
+        except Exception:
+            logger.exception("Falha ao gravar a decisão do pedido %s no banco", request_id)
+            return False
     fut = entry.get("future")
     if fut is None or fut.done():
         return False
-    _resolve_future_threadsafe(
-        fut, {"decision": decision, "message": message, "answers": answers}
-    )
+    _resolve_future_threadsafe(fut, payload)
     return True
+
+
+DECISION_POLL_SECONDS = 1.5
+
+
+async def _register_shared_decision(request_id: str, conversation_id: str) -> None:
+    """Registra o pedido no banco para que outra instância possa respondê-lo."""
+    try:
+        await asyncio.to_thread(database.register_pending_decision, request_id, conversation_id)
+    except Exception:
+        logger.exception("Falha ao registrar o pedido %s no banco", request_id)
+
+
+async def _discard_shared_decision(request_id: str) -> None:
+    try:
+        await asyncio.to_thread(database.delete_pending_decision, request_id)
+    except Exception:
+        logger.exception("Falha ao remover o pedido %s do banco", request_id)
+
+
+async def _await_decision(
+    request_id: str,
+    fut: "asyncio.Future[dict[str, Any]]",
+    timeout: float,
+) -> dict[str, Any]:
+    """Espera a decisão do usuário, venha ela desta instância ou de outra.
+
+    No Cloud Run a resposta pode cair numa instância diferente da que segura o
+    turno; essa instância grava a decisão no banco e aqui ela é lida.
+    Levanta ``asyncio.TimeoutError`` se ninguém decidir a tempo.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(fut), timeout=min(DECISION_POLL_SECONDS, remaining)
+            )
+        except asyncio.TimeoutError:
+            pass
+        try:
+            shared = await asyncio.to_thread(database.fetch_pending_decision, request_id)
+        except Exception:
+            logger.exception("Falha ao ler a decisão do pedido %s no banco", request_id)
+            shared = None
+        if shared is not None:
+            return shared
 
 
 def _normalize_question_answers(
@@ -638,6 +692,7 @@ async def _stream_chat_turn(
             "tool_name": ASK_USER_QUESTION_TOOL,
             "future": fut,
         }
+        await _register_shared_decision(request_id, conv_id)
         await event_queue.put(
             _sse_event(
                 "permission_request",
@@ -654,7 +709,7 @@ async def _stream_chat_turn(
             )
         )
         try:
-            decision_payload = await asyncio.wait_for(fut, timeout=QUESTION_TIMEOUT_SECONDS)
+            decision_payload = await _await_decision(request_id, fut, QUESTION_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             decision_payload = {
                 "decision": "deny",
@@ -662,6 +717,7 @@ async def _stream_chat_turn(
             }
         finally:
             PENDING_PERMISSIONS.pop(request_id, None)
+            await _discard_shared_decision(request_id)
 
         answers = _normalize_question_answers(tool_input, decision_payload.get("answers"))
         if decision_payload.get("decision") == "answer" and answers:
@@ -738,6 +794,7 @@ async def _stream_chat_turn(
             "tool_name": tool_name,
             "future": fut,
         }
+        await _register_shared_decision(request_id, conv_id)
 
         await event_queue.put(
             _sse_event(
@@ -760,7 +817,7 @@ async def _stream_chat_turn(
         )
 
         try:
-            decision_payload = await asyncio.wait_for(fut, timeout=300.0)
+            decision_payload = await _await_decision(request_id, fut, 300.0)
         except asyncio.TimeoutError:
             decision_payload = {
                 "decision": "deny",
@@ -768,6 +825,7 @@ async def _stream_chat_turn(
             }
         finally:
             PENDING_PERMISSIONS.pop(request_id, None)
+            await _discard_shared_decision(request_id)
 
         decision = str(decision_payload.get("decision") or "deny")
         custom_message = decision_payload.get("message")

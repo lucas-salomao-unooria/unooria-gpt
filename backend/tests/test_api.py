@@ -1468,11 +1468,21 @@ async def test_ask_user_question_collects_answers_from_ui(
             for ev in _parse_sse_lines(raw_sse):
                 observed.append(ev)
                 if ev["type"] == "permission_request":
+                    req_id = ev["request"]["id"]
+                    if len(replies) == 2:
+                        # Simula a resposta caindo em OUTRA instância do Cloud Run:
+                        # sem o pedido na memória local, a decisão vai pelo banco.
+                        agent_service.PENDING_PERMISSIONS.pop(req_id, None)
                     res = await async_client.post(
-                        f"/api/chat/permissions/{ev['request']['id']}",
+                        f"/api/chat/permissions/{req_id}",
                         json=replies.pop(0),
                     )
                     assert res.status_code == 200
+                    # Pedido já decidido não aceita segunda resposta.
+                    again = await async_client.post(
+                        f"/api/chat/permissions/{req_id}", json={"decision": "deny"}
+                    )
+                    assert again.status_code == 404
 
     requests = [e for e in observed if e["type"] == "permission_request"]
     assert [e["request"]["tool_name"] for e in requests] == ["AskUserQuestion", "AskUserQuestion"]
@@ -1490,6 +1500,9 @@ async def test_ask_user_question_collects_answers_from_ui(
     assert answered.updated_input["answers"] == resolved[0]["answers"]
     assert answered.updated_input["questions"] == questions
     assert isinstance(declined, PermissionResultDeny)
+    # Pedidos consumidos saem do banco.
+    for e in requests:
+        assert database.fetch_pending_decision(e["request"]["id"]) is None
 
 
 def test_import_workspace_skills_to_store_and_registry_updated(
