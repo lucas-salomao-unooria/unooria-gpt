@@ -215,6 +215,7 @@ def build_sanitized_subprocess_env() -> dict[str, str]:
         if github.get("name") and github.get("email"):
             env["MISSOES_GIT_NAME"] = github["name"]
             env["MISSOES_GIT_EMAIL"] = github["email"]
+    _apply_github_git_auth(env)
 
     # O container (Cloud Run) roda como root, e o CLI recusa ``bypassPermissions``
     # (``--dangerously-skip-permissions``) para root fora de sandbox. O container já
@@ -222,6 +223,47 @@ def build_sanitized_subprocess_env() -> dict[str, str]:
     if _running_as_root():
         env.setdefault("IS_SANDBOX", "1")
     return env
+
+
+# Credential helper que o git roda a cada acesso HTTPS ao github.com: responde ao ``get``
+# com o token que está no ambiente do processo. O token não vai para disco nem para a URL.
+_GITHUB_CREDENTIAL_HELPER = (
+    '!f() { test "$1" = get || return 0; '
+    'echo username=x-access-token; echo "password=$MISSOES_GITHUB_TOKEN"; }; f'
+)
+
+
+def _apply_github_git_auth(env: dict[str, str]) -> None:
+    """Faz o ``git``/``gh`` que o agente roda usar o ``MISSOES_GITHUB_TOKEN`` do ambiente.
+
+    Sem isso só o hook dos plugins lia o token: um ``git push`` direto no clone das missões
+    caía em ``could not read Username for 'https://github.com'``. A config vai por
+    ``GIT_CONFIG_COUNT``/``GIT_CONFIG_KEY_n``, somada à que já estiver no ambiente.
+    """
+    token = env.get("MISSOES_GITHUB_TOKEN", "").strip()
+    if not token:
+        return
+    try:
+        count = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
+    except ValueError:
+        count = 0
+    entries = [
+        # Zera helpers herdados (ex.: um store vazio) e põe o nosso só para o github.com.
+        ("credential.https://github.com.helper", ""),
+        ("credential.https://github.com.helper", _GITHUB_CREDENTIAL_HELPER),
+    ]
+    for key, value in entries:
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = value
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GH_TOKEN"] = token
+    name, email = env.get("MISSOES_GIT_NAME", "").strip(), env.get("MISSOES_GIT_EMAIL", "").strip()
+    if name and email:
+        for role in ("AUTHOR", "COMMITTER"):
+            env[f"GIT_{role}_NAME"] = name
+            env[f"GIT_{role}_EMAIL"] = email
 
 
 def _running_as_root() -> bool:
