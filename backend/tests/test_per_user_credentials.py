@@ -342,3 +342,31 @@ def test_validacao_do_token_no_github(monkeypatch):
     with pytest.raises(HTTPException) as e:
         asyncio.run(svc._validate("tok"))
     assert "não pode gravar" in e.value.detail
+
+
+def test_git_do_agente_usa_o_token_do_github(monkeypatch, tmp_path):
+    """``git push`` direto no clone das missões autentica com o token, sem pedir usuário."""
+    import subprocess
+
+    monkeypatch.delenv("CLAUDE_CREDENTIALS_PER_USER", raising=False)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.setenv("MISSOES_GITHUB_TOKEN", "ghp_org_fake")
+    config.save_github_credentials(
+        {"token": "ghp_pessoal_fake", "name": "Pessoa", "email": "pessoa@example.com"}
+    )
+
+    env = config.build_sanitized_subprocess_env()
+    out = subprocess.run(
+        ["git", "credential", "fill"],
+        input="protocol=https\nhost=github.com\n\n",
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "username=x-access-token" in out.stdout
+    assert "password=ghp_pessoal_fake" in out.stdout
+    assert env["GH_TOKEN"] == "ghp_pessoal_fake"
+    assert env["GIT_AUTHOR_EMAIL"] == "pessoa@example.com"
+    assert "ghp_pessoal_fake" not in "".join(v for k, v in env.items() if k.startswith("GIT_CONFIG"))
