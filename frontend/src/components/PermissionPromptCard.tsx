@@ -16,13 +16,15 @@ import {
   Zap,
 } from "lucide-react";
 import type { PermissionDecision, PermissionRequestItem } from "@/lib/types";
+import { AskUserQuestionCard } from "@/components/AskUserQuestionCard";
 
 interface PermissionPromptCardProps {
   request: PermissionRequestItem;
   onResolve: (
     requestId: string,
     decision: PermissionDecision,
-    message?: string
+    message?: string,
+    answers?: Record<string, string>
   ) => Promise<void>;
 }
 
@@ -57,7 +59,15 @@ function getStringField(
   return null;
 }
 
-export function PermissionPromptCard({
+export function PermissionPromptCard(props: PermissionPromptCardProps) {
+  // Pergunta do Claude (AskUserQuestion): formulário com opções, não um pedido de permissão.
+  if (props.request.tool_name === "AskUserQuestion") {
+    return <AskUserQuestionCard {...props} />;
+  }
+  return <ToolPermissionCard {...props} />;
+}
+
+function ToolPermissionCard({
   request,
   onResolve,
 }: PermissionPromptCardProps) {

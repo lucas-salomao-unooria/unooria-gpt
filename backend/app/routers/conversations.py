@@ -245,6 +245,7 @@ async def decide_permission(
         request_id=request_id,
         decision=payload.decision,
         message=payload.message,
+        answers=payload.answers,
     )
     if not resolved:
         raise HTTPException(

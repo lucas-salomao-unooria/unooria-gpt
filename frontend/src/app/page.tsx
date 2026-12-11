@@ -748,12 +748,14 @@ export default function HomePage() {
   const handleResolvePermission = async (
     requestId: string,
     decision: PermissionDecision,
-    message?: string
+    message?: string,
+    answers?: Record<string, string>
   ) => {
     try {
       const res = await resolvePermission(requestId, {
         decision,
         message: message?.trim() ? message.trim() : null,
+        answers: answers ?? null,
       });
       setPermissionRequests((prev) =>
         prev.map((req) =>
@@ -762,6 +764,7 @@ export default function HomePage() {
                 ...req,
                 status: res.decision === "deny" ? "denied" : "allowed",
                 resolvedDecision: res.decision,
+                answers: answers ?? req.answers,
               }
             : req
         )
@@ -921,6 +924,7 @@ export default function HomePage() {
                         status:
                           event.decision === "deny" ? "denied" : "allowed",
                         resolvedDecision: event.decision,
+                        answers: event.answers ?? r.answers,
                       }
                     : r
                 )

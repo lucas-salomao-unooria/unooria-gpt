@@ -903,6 +903,14 @@ export async function streamChat(
             typeof raw.new_permission_mode === "string"
               ? (raw.new_permission_mode as PermissionMode)
               : null,
+          answers:
+            raw.answers && typeof raw.answers === "object"
+              ? Object.fromEntries(
+                  Object.entries(raw.answers as Record<string, unknown>).map(
+                    ([k, v]) => [k, String(v)]
+                  )
+                )
+              : undefined,
         });
       } else if (eventType === "registry_updated") {
         onEvent({
@@ -972,7 +980,11 @@ export async function stopChat(convId: string): Promise<{ stopped: boolean }> {
 
 export async function resolvePermission(
   requestId: string,
-  payload: { decision: PermissionDecision; message?: string | null }
+  payload: {
+    decision: PermissionDecision;
+    message?: string | null;
+    answers?: Record<string, string> | null;
+  }
 ): Promise<{ request_id: string; resolved: boolean; decision: string }> {
   return requestJson<{
     request_id: string;
